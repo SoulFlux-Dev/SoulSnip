@@ -91,6 +91,10 @@ impl DocumentSession {
         self.canvas.is_dirty
     }
 
+    pub fn needs_save_before_quit(&self) -> bool {
+        self.is_populated() && (!self.has_saved_path() || self.is_dirty())
+    }
+
     pub fn is_blank_sketchpad(&self) -> bool {
         self.canvas.is_blank_sketchpad
     }
@@ -173,8 +177,10 @@ pub struct WorkspaceTabManager {
     pub spawned_window_count: usize,
     pub last_spawned_window_path: Option<std::path::PathBuf>,
     pub rename_tab: Option<(DocumentTabId, String)>,
+    pub(super) rename_focus_pending: bool,
     pub delete_tab: Option<DocumentTabId>,
     pub(super) unsaved_close_tab: Option<DocumentTabId>,
+    pub(super) unsaved_quit_prompt: bool,
     pub tab_action_error: Option<String>,
     pub pending_deletions: Vec<crate::review_documents::PendingWorkspaceDeletion>,
     pub(super) deletion_scan_directory: Option<std::path::PathBuf>,
@@ -205,8 +211,10 @@ impl WorkspaceTabManager {
             spawned_window_count: 0,
             last_spawned_window_path: None,
             rename_tab: None,
+            rename_focus_pending: false,
             delete_tab: None,
             unsaved_close_tab: None,
+            unsaved_quit_prompt: false,
             tab_action_error: None,
             pending_deletions: Vec::new(),
             deletion_scan_directory: None,
@@ -215,6 +223,22 @@ impl WorkspaceTabManager {
 
     pub fn len(&self) -> usize {
         self.sessions.len()
+    }
+
+    pub fn unsaved_tab_indices(&self) -> Vec<usize> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, session)| session.needs_save_before_quit().then_some(idx))
+            .collect()
+    }
+
+    pub fn open_rename_tab(&mut self, id: DocumentTabId) {
+        if let Some(session) = self.sessions.iter().find(|session| session.id == id) {
+            self.rename_tab = Some((id, session.review_margin.export_base_name.clone()));
+            self.rename_focus_pending = true;
+            self.tab_action_error = None;
+        }
     }
 
     pub fn is_empty(&self) -> bool {

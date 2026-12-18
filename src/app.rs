@@ -42,10 +42,11 @@ use crate::tray::SystemTrayDaemon;
 #[cfg(test)]
 use crate::tray::{TrayClickKind, TrayDaemonAction};
 
-/// Root application state for SoulSnip-Rust.
+/// Root application state for Soul Snip.
 pub struct SoulSnipApp {
-    /// Last export or clipboard outcome, shown until dismissed by the user.
+    /// Last export or clipboard outcome, shown until dismissed (or expired for transient successes).
     pub export_notice: Option<String>,
+    pub(crate) export_notice_expires_at: Option<std::time::Instant>,
     #[cfg(test)]
     save_as_selection: Option<std::path::PathBuf>,
     #[cfg(test)]
@@ -129,6 +130,7 @@ impl SoulSnipApp {
     ) -> Self {
         Self {
             export_notice: None,
+            export_notice_expires_at: None,
             #[cfg(test)]
             save_as_selection: None,
             #[cfg(test)]
@@ -427,8 +429,39 @@ impl SoulSnipApp {
                 decision
             }
             WindowCloseBehavior::KeepRunningInTray => self.confirm_keep_running_in_tray(ctx, false),
-            WindowCloseBehavior::QuitApplication => self.confirm_quit_application(ctx, false),
+            WindowCloseBehavior::QuitApplication => self.request_quit(ctx, false),
         }
+    }
+
+    pub fn request_quit(
+        &mut self,
+        ctx: &egui::Context,
+        remember_choice: bool,
+    ) -> CloseWindowDecision {
+        self.close_prompt_open = false;
+        self.clear_close_prompt_rects();
+        if remember_choice {
+            self.config.window_close_behavior = WindowCloseBehavior::QuitApplication;
+            self.persist_quick_export_config();
+        }
+        if self.tabs.unsaved_tab_indices().is_empty() {
+            return self.confirm_quit_application(ctx, false);
+        }
+        if self.tray_daemon.studio_parked_in_tray {
+            let _ = Win32StudioWindowController::restore_and_focus_viewport(
+                ctx,
+                &mut self.chrome.state,
+                &mut self.tray_daemon,
+            );
+        }
+        let canvas = &mut self.tabs.active_session_mut().canvas;
+        canvas.cancel_active_drag();
+        canvas.close_context_menu();
+        self.tabs.unsaved_quit_prompt = true;
+        self.tabs.tab_action_error = None;
+        let decision = CloseWindowDecision::PromptOpened;
+        self.last_close_window_decision = Some(decision);
+        decision
     }
 
     /// Confirms keeping Soul Snip running in the system tray on window close, optionally persisting
@@ -439,7 +472,7 @@ impl SoulSnipApp {
         remember_choice: bool,
     ) -> CloseWindowDecision {
         if !crate::capture::desktop_integration_enabled() {
-            return self.confirm_quit_application(ctx, false);
+            return self.request_quit(ctx, false);
         }
         self.close_prompt_open = false;
         self.close_confirmed_quit = false;
@@ -773,7 +806,7 @@ impl SoulSnipApp {
         match self.execute_quick_copy_export() {
             Ok(receipt) => {
                 self.pending_clipboard_flush |= receipt.clipboard_receipt.is_some();
-                self.export_notice = Some(match receipt.clip_mode {
+                self.set_transient_notice(match receipt.clip_mode {
                     crate::config::QuickClipMode::SmartPng => {
                         format!("Copied SmartPNG: {}", receipt.saved_png_path.display())
                     }
@@ -804,7 +837,7 @@ impl SoulSnipApp {
                 }
                 self.tabs.active_session_mut().review_margin.review_document_error =
                     Some(error.to_string());
-                self.export_notice = Some(format!("Export failed: {error}"));
+                self.set_persistent_notice(format!("Export failed: {error}"));
             }
         }
         ctx.request_repaint();
@@ -836,6 +869,22 @@ impl SoulSnipApp {
         }
     }
 
+    pub(crate) fn set_transient_notice(&mut self, message: impl Into<String>) {
+        self.export_notice = Some(message.into());
+        self.export_notice_expires_at =
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(4));
+    }
+
+    pub(crate) fn set_persistent_notice(&mut self, message: impl Into<String>) {
+        self.export_notice = Some(message.into());
+        self.export_notice_expires_at = None;
+    }
+
+    pub(crate) fn clear_export_notice(&mut self) {
+        self.export_notice = None;
+        self.export_notice_expires_at = None;
+    }
+
     fn report_clipboard_result(
         &mut self,
         result: Result<crate::clipboard::ClipboardReceipt, crate::clipboard::ClipboardError>,
@@ -843,9 +892,9 @@ impl SoulSnipApp {
         match result {
             Ok(_) => {
                 self.pending_clipboard_flush = true;
-                self.export_notice = Some("Copied to clipboard.".into());
+                self.set_transient_notice("Copied to clipboard.");
             }
-            Err(error) => self.export_notice = Some(format!("Copy failed: {error}")),
+            Err(error) => self.set_persistent_notice(format!("Copy failed: {error}")),
         }
     }
 
@@ -876,18 +925,18 @@ impl SoulSnipApp {
                 .zip(workspace.directory())
                 .is_some_and(|(parent, root)| parent.starts_with(root))
         {
-            self.export_notice = Some("Save As must use a location outside the managed workspace. Use Save to update owned files.".into());
+            self.set_persistent_notice("Save As must use a location outside the managed workspace. Use Save to update owned files.");
             return;
         }
         if standalone.is_some_and(|path| path.exists()) {
-            self.export_notice = Some(
-                "Save As requires a new standalone filename; existing files are protected.".into(),
+            self.set_persistent_notice(
+                "Save As requires a new standalone filename; existing files are protected.",
             );
             return;
         }
         let session = self.tabs.active_session_mut();
         if matches!(session.voice_memo.status_recording, RecordingStatus::Recording { .. }) {
-            self.export_notice = Some("Finish recording before saving a review document.".into());
+            self.set_persistent_notice("Finish recording before saving a review document.");
             return;
         }
         let result = (|| {
@@ -938,7 +987,7 @@ impl SoulSnipApp {
         match result {
             Ok(path) => {
                 self.pending_clipboard_flush |= self.config.auto_copy_on_save;
-                self.export_notice = Some(format!("Document saved: {}", path.display()));
+                self.set_transient_notice(format!("Document saved: {}", path.display()));
             }
             Err(error) => {
                 if error.to_string().contains("Image changed") {
@@ -946,7 +995,7 @@ impl SoulSnipApp {
                 }
                 session.review_margin.review_document_error = Some(error.to_string());
                 let message = error.to_string();
-                self.export_notice = Some(if message.starts_with("Document saved;") {
+                self.set_persistent_notice(if message.starts_with("Document saved;") {
                     message
                 } else {
                     format!("Save failed: {message}")
@@ -983,18 +1032,23 @@ impl SoulSnipApp {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if let Some(rect) = self.tabs.render_pending_deletion_retry(ui) { self.chrome.topbar.interactive_rects.push(rect); }
+                    let has_selection = self.tabs.active_session().canvas.has_cuttable_selection();
+                    let reserved_w = if has_selection { 475.0_f32 } else { 430.0_f32 };
+                    let tab_count = self.tabs.len().max(1) as f32;
+                    let avail_for_tabs = (ui.available_width() - reserved_w).max(0.0);
+                    let per_tab_text_px = (avail_for_tabs / tab_count) - 68.0;
+                    let max_chars = ((per_tab_text_px / 6.8).floor().max(0.0) as usize).clamp(6, 24);
                     for idx in 0..self.tabs.len() {
                         let is_active = idx == self.tabs.active_tab_index;
                         let tab_id = self.tabs.sessions[idx].id;
                         let raw_title = self.tabs.sessions[idx].title().to_owned();
                         let is_dirty = self.tabs.sessions[idx].is_dirty();
 
-                        let max_chars = 24usize;
                         let truncated_title: String = if raw_title.chars().count() > max_chars {
                             let prefix: String = raw_title.chars().take(max_chars - 1).collect();
                             format!("{prefix}…")
                         } else {
-                            raw_title
+                            raw_title.clone()
                         };
                         let dirty_suffix = if is_dirty { " *" } else { "" };
                         let label_text = format!("#{}: {}{}", idx + 1, truncated_title, dirty_suffix);
@@ -1054,14 +1108,16 @@ impl SoulSnipApp {
                         }
                         self.chrome.topbar.interactive_rects.push(pill_rect);
 
+                        let path_line = self.tabs.sessions[idx]
+                            .saved_folder()
+                            .map(|path| format!("\n{}", path.display()))
+                            .unwrap_or_default();
                         let select_resp = select_resp.on_hover_text(format!(
-                            "Tab #{} (ID {}) - Right-click to rename or delete, Middle-click or Ctrl+W to close",
-                            idx + 1,
-                            tab_id
+                            "{raw_title}{path_line}\nRight-click for tab actions, F2 to rename, Middle-click or Ctrl+W to close"
                         ));
                         let close_resp = close_resp.on_hover_text("Close Tab (Ctrl+W)");
                         select_resp.context_menu(|ui| {
-                            self.tabs.render_tab_context_menu(ui, idx, tab_id);
+                            self.render_tab_context_menu(ui, idx, tab_id);
                         });
 
                         if close_resp.clicked() || select_resp.middle_clicked() {
@@ -1367,10 +1423,22 @@ impl SoulSnipApp {
                     self.settings_notice = None;
                 }
             }
+            if let Some(expires_at) = self.export_notice_expires_at {
+                let now = std::time::Instant::now();
+                if now >= expires_at {
+                    self.clear_export_notice();
+                } else {
+                    ctx.request_repaint_after(expires_at.saturating_duration_since(now));
+                }
+            }
+            let is_transient_notice =
+                self.export_notice.is_some() && self.export_notice_expires_at.is_some();
+
             // Status footer bar
             let status_frame =
                 Frame::NONE.fill(palette.titlebar_bg).inner_margin(Margin::symmetric(12, 5));
-            if self.config.show_status_bar || self.export_notice.is_some() {
+            if self.config.show_status_bar || (self.export_notice.is_some() && !is_transient_notice)
+            {
                 let active_tool = self.chrome.topbar.active_tool;
                 let zoom_pct = self.tabs.active_session().canvas.viewport.zoom_percent();
                 let ann_count = self.tabs.active_session().canvas.scene.annotations.len();
@@ -1392,7 +1460,7 @@ impl SoulSnipApp {
                                 }
                                 ui.add(egui::Label::new(notice).truncate()).on_hover_text(notice);
                                 if dismiss {
-                                    self.export_notice = None;
+                                    self.clear_export_notice();
                                 }
                                 return;
                             }
@@ -1602,6 +1670,34 @@ impl SoulSnipApp {
 
             // Window close Keep Running / Quit confirmation modal overlay
             self.render_close_confirmation_modal(ctx, &palette);
+
+            if !self.config.show_status_bar
+                && is_transient_notice
+                && let Some(notice) = self.export_notice.as_deref()
+            {
+                egui::Area::new(egui::Id::new("soulsnip_transient_toast"))
+                    .interactable(false)
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_BOTTOM, Vec2::new(0.0, -14.0))
+                    .show(ctx, |ui| {
+                        Frame::NONE
+                            .fill(palette.panel_bg)
+                            .stroke(egui::Stroke::new(1.0, palette.border_stroke))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(12, 6))
+                            .show(ui, |ui| {
+                                ui.set_max_width(520.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(notice)
+                                            .size(11.5)
+                                            .color(palette.text_primary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                    });
+            }
         });
 
         self.render_settings(ctx);
@@ -1715,7 +1811,7 @@ impl SoulSnipApp {
         }
         if self.pending_clipboard_flush {
             if let Err(error) = self.clipboard.flush_latest_to_win32() {
-                self.export_notice = Some(format!("Clipboard publish failed: {error}"));
+                self.set_persistent_notice(format!("Clipboard publish failed: {error}"));
                 ctx.request_repaint();
             }
             self.pending_clipboard_flush = false;

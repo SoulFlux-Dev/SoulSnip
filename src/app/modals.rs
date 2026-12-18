@@ -487,7 +487,7 @@ impl SoulSnipApp {
             self.confirm_keep_running_in_tray(ctx, remember);
         } else if trigger_quit {
             let remember = self.close_prompt_remember_choice;
-            self.confirm_quit_application(ctx, remember);
+            self.request_quit(ctx, remember);
         } else if trigger_cancel {
             self.close_window_close_prompt();
         }

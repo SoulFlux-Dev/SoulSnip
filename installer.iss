@@ -5,7 +5,7 @@
 ; and an optional self-contained Portable Mode .portable marker.
 
 #define MyAppName "Soul Snip"
-#define MyAppVersion "0.2.4"
+#define MyAppVersion "0.2.5"
 #define MyAppPublisher "SoulFlux Studios"
 #define MyAppExeName "soulsnip.exe"
 #ifndef ReleaseBinaryPath
@@ -31,11 +31,11 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\{#MyAppExeName}
-VersionInfoVersion=0.2.4.0
+VersionInfoVersion=0.2.5.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=Soul Snip screen capture and annotation tool
 VersionInfoProductName={#MyAppName}
-VersionInfoProductVersion=0.2.4.0
+VersionInfoProductVersion=0.2.5.0
 VersionInfoCopyright=Copyright (c) 2026 SoulFlux Studios. MIT OR Apache-2.0 License.
 #ifdef SignCommand
 SignTool={#SignCommand}

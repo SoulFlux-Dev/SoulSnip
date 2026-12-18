@@ -192,7 +192,7 @@ impl SmartPngMetadata {
 
 /// Recovery uses exactly the displayed samples. Protected source pixels, including
 /// unused high-resolution samples, never survive in the stored layer image.
-/// Rule Authority: extend recovery preparation to own both bitmap and placement.
+/// Prepares a flattened recovery bitmap and placement bounds from the live canvas.
 pub(super) fn comment_layer_source(
     canvas: &CanvasState,
     layer: &crate::history::PastedImageLayer,

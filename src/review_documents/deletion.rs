@@ -311,7 +311,7 @@ impl AnchoredDirectory {
         {
             use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
             use windows::Win32::{
-                Foundation::HANDLE,
+                Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, HANDLE},
                 Storage::FileSystem::{
                     FILE_RENAME_INFO, FileRenameInfo, SetFileInformationByHandle,
                 },
@@ -336,7 +336,15 @@ impl AnchoredDirectory {
                     info.cast(),
                     bytes as u32,
                 )
-                .map_err(std::io::Error::other)?;
+                .map_err(|err| {
+                    if err.code() == ERROR_ALREADY_EXISTS.into()
+                        || err.code() == ERROR_FILE_EXISTS.into()
+                    {
+                        std::io::Error::new(std::io::ErrorKind::AlreadyExists, err)
+                    } else {
+                        std::io::Error::other(err)
+                    }
+                })?;
             }
         }
         #[cfg(unix)]
@@ -633,6 +641,115 @@ fn c_name(name: &OsStr) -> std::io::Result<std::ffi::CString> {
 #[cfg(unix)]
 fn syscall(result: libc::c_int) -> std::io::Result<()> {
     if result == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
+fn validate_workspace_folder_name(name: &OsStr) -> std::io::Result<()> {
+    let Some(text) = name.to_str() else {
+        return Err(std::io::Error::other("Invalid workspace folder name"));
+    };
+    if text.is_empty()
+        || text == "."
+        || text == ".."
+        || Path::new(name).components().count() != 1
+        || text.contains(['/', '\\', ':'])
+        || !text.ends_with(".soulsnip")
+    {
+        return Err(std::io::Error::other("Invalid workspace folder name"));
+    }
+    Ok(())
+}
+
+fn rename_workspace_directory_exact_io(
+    root: &Path,
+    expected_id: &str,
+    exact_name: &OsStr,
+) -> std::io::Result<PathBuf> {
+    if root.extension().and_then(|s| s.to_str()) != Some("soulsnip") {
+        return Err(std::io::Error::other("Rename requires an owned .soulsnip folder."));
+    }
+    validate_workspace_folder_name(exact_name)?;
+    let parent_path =
+        root.parent().ok_or_else(|| std::io::Error::other("Invalid workspace root"))?;
+    let old_name =
+        root.file_name().ok_or_else(|| std::io::Error::other("Invalid workspace root"))?;
+    if old_name == exact_name {
+        return Ok(root.to_path_buf());
+    }
+    let parent = AnchoredDirectory::open(parent_path)?;
+    let mut source = parent.detachable_child(old_name)?;
+    if source.read_bytes(OsStr::new("workspace.id"))?.as_deref() != Some(expected_id.as_bytes()) {
+        return Err(std::io::Error::other("Workspace identity changed before rename"));
+    }
+    let case_only = cfg!(windows)
+        && old_name
+            .to_str()
+            .zip(exact_name.to_str())
+            .is_some_and(|(old, new)| old.eq_ignore_ascii_case(new));
+    if !case_only {
+        match fs::symlink_metadata(parent.path.join(exact_name)) {
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "Target folder already exists",
+                ));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    source.detach(&parent, old_name, &parent, exact_name)?;
+    parent.path.join(exact_name).canonicalize()
+}
+
+pub(super) fn rename_workspace_directory_exact(
+    root: &Path,
+    expected_id: &str,
+    exact_name: &OsStr,
+) -> Result<PathBuf, SmartPngError> {
+    rename_workspace_directory_exact_io(root, expected_id, exact_name).map_err(io)
+}
+
+pub(super) fn rename_workspace_directory(
+    root: &Path,
+    expected_id: &str,
+    new_base: &str,
+) -> Result<PathBuf, SmartPngError> {
+    let desired = format!("{new_base}.soulsnip");
+    let old_name = root.file_name().ok_or_else(|| error("Invalid workspace root"))?;
+    if old_name == OsStr::new(&desired) {
+        return Ok(root.to_path_buf());
+    }
+    if cfg!(windows) && old_name.to_str().is_some_and(|old| old.eq_ignore_ascii_case(&desired)) {
+        return rename_workspace_directory_exact_io(root, expected_id, OsStr::new(&desired))
+            .map_err(|err| {
+                error(format!(
+                    "Could not rename workspace folder (make sure no files inside it are open in another app): {err}"
+                ))
+            });
+    }
+    let parent_path = root.parent().ok_or_else(|| error("Invalid workspace root"))?;
+    for suffix in 0..10000u32 {
+        let candidate =
+            if suffix == 0 { desired.clone() } else { format!("{new_base}-{suffix}.soulsnip") };
+        if old_name == OsStr::new(&candidate) {
+            return Ok(root.to_path_buf());
+        }
+        match fs::symlink_metadata(parent_path.join(&candidate)) {
+            Ok(_) => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(io(err)),
+        }
+        match rename_workspace_directory_exact_io(root, expected_id, OsStr::new(&candidate)) {
+            Ok(renamed) => return Ok(renamed),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(error(format!(
+                    "Could not rename workspace folder (make sure no files inside it are open in another app): {err}"
+                )));
+            }
+        }
+    }
+    Err(error("Cannot reserve a new review workspace folder name"))
 }
 
 #[cfg(test)]

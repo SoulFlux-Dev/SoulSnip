@@ -11,25 +11,6 @@ impl WorkspaceTabManager {
         Some(response.rect)
     }
 
-    pub(super) fn render_tab_context_menu(&mut self, ui: &mut Ui, index: usize, id: DocumentTabId) {
-        if ui.button("Rename tab...").clicked() {
-            self.rename_tab =
-                Some((id, self.sessions[index].review_margin.export_base_name.clone()));
-            self.tab_action_error = None;
-            ui.close();
-        }
-        if ui
-            .add_enabled(
-                self.sessions[index].canvas.review_workspace.is_some(),
-                egui::Button::new("Delete image folder..."),
-            )
-            .clicked()
-        {
-            self.delete_tab = Some(id);
-            self.tab_action_error = None;
-            ui.close();
-        }
-    }
     pub(super) fn discover_pending_deletions(&mut self, directory: &std::path::Path) {
         if self.deletion_scan_directory.as_deref() == Some(directory) {
             return;
@@ -54,10 +35,13 @@ impl WorkspaceTabManager {
             self.pending_deletions.first().map(|pending| pending.last_error.clone());
     }
     pub fn tab_action_open(&self) -> bool {
-        self.rename_tab.is_some() || self.delete_tab.is_some() || self.unsaved_close_tab.is_some()
+        self.rename_tab.is_some()
+            || self.delete_tab.is_some()
+            || self.unsaved_close_tab.is_some()
+            || self.unsaved_quit_prompt
     }
 
-    /// State Authority: extend the tab manager for confirmed managed-folder removal.
+    /// Deletes the tab's managed .soulsnip folder and closes all tabs sharing it.
     pub fn delete_tab_workspace(
         &mut self,
         id: DocumentTabId,
@@ -105,6 +89,7 @@ impl WorkspaceTabManager {
         self.active_tab_index = retained_active.unwrap_or(0);
         self.ensure_non_empty();
         self.rename_tab = None;
+        self.rename_focus_pending = false;
         self.delete_tab = None;
         self.tab_action_error = None;
         if retained_active.is_none() {
@@ -114,9 +99,96 @@ impl WorkspaceTabManager {
         }
         Ok(())
     }
+
+    pub fn rename_tab(
+        &mut self,
+        id: DocumentTabId,
+        raw: &str,
+        chrome: &mut CsdWindowChrome,
+    ) -> Result<(), crate::smart_png::SmartPngError> {
+        use crate::smart_png::SmartPngError;
+        let index = self
+            .sessions
+            .iter()
+            .position(|session| session.id == id)
+            .ok_or_else(|| SmartPngError::IoError("The tab is no longer open.".into()))?;
+        let old_root = self.sessions[index]
+            .canvas
+            .review_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.directory().map(std::path::Path::to_path_buf));
+        let shares_target = |session: &DocumentSession| {
+            session.id == id
+                || old_root.as_deref().is_some_and(|root| {
+                    session
+                        .canvas
+                        .review_workspace
+                        .as_ref()
+                        .is_some_and(|workspace| workspace.directory() == Some(root))
+                })
+        };
+        if self.sessions.iter().filter(|session| shares_target(session)).any(|session| {
+            matches!(session.voice_memo.status_recording, RecordingStatus::Recording { .. })
+                || session.canvas.drag_mode.is_some()
+        }) {
+            return Err(SmartPngError::IoError(
+                "Finish recording and canvas interactions before renaming this tab.".into(),
+            ));
+        }
+        self.sessions[index].rename(raw)?;
+        if let Some(old_root) = old_root
+            && let Some(updated) = self.sessions[index].canvas.review_workspace.clone()
+            && let Some(new_root) = updated.directory().map(std::path::Path::to_path_buf)
+        {
+            for sibling in &mut self.sessions {
+                if sibling.id != id
+                    && sibling.canvas.review_workspace.as_ref().is_some_and(|workspace| {
+                        workspace.id == updated.id
+                            && workspace.directory() == Some(old_root.as_path())
+                    })
+                {
+                    sibling.canvas.review_workspace.as_mut().unwrap().sync_renamed_from(&updated);
+                    if new_root != old_root {
+                        sibling.rebase_managed_paths(&old_root, &new_root);
+                    }
+                    sibling.restore_image_name();
+                }
+            }
+        }
+        self.sync_active_tab_metadata(chrome);
+        Ok(())
+    }
 }
 
 impl SoulSnipApp {
+    pub(super) fn render_tab_context_menu(&mut self, ui: &mut Ui, index: usize, id: DocumentTabId) {
+        let folder = self.tabs.sessions[index].saved_folder().map(std::path::Path::to_path_buf);
+        let has_workspace = self.tabs.sessions[index].canvas.review_workspace.is_some();
+        if ui
+            .add_enabled(folder.is_some(), egui::Button::new("Open Folder"))
+            .on_disabled_hover_text("Save the image to open its folder.")
+            .clicked()
+            && let Some(folder) = folder
+        {
+            let result = std::path::absolute(&folder)
+                .map_err(|error| error.to_string())
+                .and_then(|path| crate::settings::open_folder(&path));
+            if let Err(error) = result {
+                self.set_persistent_notice(format!("Could not open image folder: {error}"));
+            }
+            ui.close();
+        }
+        if ui.button("Rename tab...").clicked() {
+            self.tabs.open_rename_tab(id);
+            ui.close();
+        }
+        if ui.add_enabled(has_workspace, egui::Button::new("Delete image folder...")).clicked() {
+            self.tabs.delete_tab = Some(id);
+            self.tabs.tab_action_error = None;
+            ui.close();
+        }
+    }
+
     pub(super) fn request_tab_close(&mut self, index: usize) {
         let Some(session) = self.tabs.sessions.get(index) else {
             return;
@@ -182,7 +254,7 @@ impl SoulSnipApp {
                 }
                 match session.save_review_to_disk(&config, &mut self.clipboard) {
                     Ok(path) => {
-                        self.export_notice = Some(format!("Document saved: {}", path.display()));
+                        self.set_transient_notice(format!("Document saved: {}", path.display()));
                     }
                     Err(error) => {
                         self.tabs.tab_action_error = Some(format!("Save failed: {error}"));
@@ -196,16 +268,108 @@ impl SoulSnipApp {
         self.tabs.tab_action_error = None;
     }
 
+    fn render_unsaved_quit_modal(&mut self, ctx: &egui::Context) {
+        enum Decision {
+            SaveAll,
+            DiscardAll,
+        }
+
+        let unsaved = self.tabs.unsaved_tab_indices();
+        if unsaved.is_empty() {
+            self.tabs.unsaved_quit_prompt = false;
+            self.tabs.tab_action_error = None;
+            self.confirm_quit_application(ctx, false);
+            return;
+        }
+        let mut cancel = false;
+        let heading = if unsaved.len() == 1 {
+            "Save unsaved image before quitting?".to_owned()
+        } else {
+            format!("Save {} unsaved images before quitting?", unsaved.len())
+        };
+        let modal = egui::Modal::new(egui::Id::new("soulsnip_quit_unsaved_tabs")).show(ctx, |ui| {
+            ui.heading(heading);
+            for &idx in unsaved.iter().take(5) {
+                ui.label(self.tabs.sessions[idx].title());
+            }
+            if unsaved.len() > 5 {
+                ui.label(format!("... and {} more", unsaved.len() - 5));
+            }
+            ui.label("Discard all closes Soul Snip and discards unsaved changes.");
+            if let Some(error) = &self.tabs.tab_action_error {
+                ui.label(error);
+            }
+            ui.horizontal(|ui| {
+                let save_all = ui.button("Save all").clicked();
+                let discard_all = ui.button("Discard all").clicked();
+                cancel = ui.button("Cancel").clicked();
+                if save_all {
+                    Some(Decision::SaveAll)
+                } else if discard_all {
+                    Some(Decision::DiscardAll)
+                } else {
+                    None
+                }
+            })
+            .inner
+        });
+        if cancel || modal.should_close() {
+            self.tabs.unsaved_quit_prompt = false;
+            self.tabs.tab_action_error = None;
+            self.last_close_window_decision = Some(CloseWindowDecision::Cancelled);
+            return;
+        }
+        match modal.inner {
+            None => return,
+            Some(Decision::DiscardAll) => {}
+            Some(Decision::SaveAll) => {
+                for idx in unsaved {
+                    let mut config = self.config.clone();
+                    config.apply_router_bounds(&self.path_router);
+                    let session = &mut self.tabs.sessions[idx];
+                    if let Some(workspace) = &session.canvas.review_workspace {
+                        workspace.restore_export_settings(&mut config);
+                    }
+                    let title = session.title().to_owned();
+                    if let Err(error) = session.save_review_to_disk(&config, &mut self.clipboard) {
+                        self.tabs.tab_action_error =
+                            Some(format!("Save failed ({title}): {error}"));
+                        return;
+                    }
+                }
+            }
+        }
+        self.tabs.unsaved_quit_prompt = false;
+        self.tabs.tab_action_error = None;
+        self.confirm_quit_application(ctx, false);
+    }
+
     pub(super) fn render_tab_action_modal(&mut self, ctx: &egui::Context) {
-        if let Some(id) = self.tabs.unsaved_close_tab {
+        if self.tabs.unsaved_quit_prompt {
+            self.render_unsaved_quit_modal(ctx);
+        } else if let Some(id) = self.tabs.unsaved_close_tab {
             self.render_unsaved_close_modal(ctx, id);
         } else if let Some((id, mut name)) = self.tabs.rename_tab.clone() {
             let mut apply = false;
             let mut cancel = false;
+            let mut enter_submitted = false;
             let modal = egui::Modal::new(egui::Id::new("soulsnip_rename_tab")).show(ctx, |ui| {
                 ui.heading("Rename tab");
-                ui.label("Image name (saved with this workspace)");
-                ui.text_edit_singleline(&mut name);
+                ui.label("Image name (also renames the saved folder or file)");
+                let edit_id = egui::Id::new("soulsnip_rename_tab_input");
+                let edit_resp = ui.add(egui::TextEdit::singleline(&mut name).id(edit_id));
+                if self.tabs.rename_focus_pending {
+                    self.tabs.rename_focus_pending = false;
+                    let mut state = egui::TextEdit::load_state(ctx, edit_id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(name.chars().count()),
+                    )));
+                    egui::TextEdit::store_state(ctx, edit_id, state);
+                    edit_resp.request_focus();
+                }
+                enter_submitted =
+                    edit_resp.lost_focus() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
                 if let Some(error) = &self.tabs.tab_action_error {
                     ui.label(error);
                 }
@@ -214,25 +378,17 @@ impl SoulSnipApp {
                     cancel = ui.button("Cancel").clicked();
                 });
             });
+            apply |= enter_submitted;
             self.tabs.rename_tab = Some((id, name.clone()));
             if cancel || modal.should_close() {
                 self.tabs.rename_tab = None;
+                self.tabs.rename_focus_pending = false;
                 self.tabs.tab_action_error = None;
             } else if apply {
-                let result = self
-                    .tabs
-                    .sessions
-                    .iter_mut()
-                    .find(|session| session.id == id)
-                    .ok_or_else(|| {
-                        crate::smart_png::SmartPngError::IoError(
-                            "The tab is no longer open.".into(),
-                        )
-                    })
-                    .and_then(|session| session.rename(&name));
-                match result {
+                match self.tabs.rename_tab(id, &name, &mut self.chrome) {
                     Ok(()) => {
                         self.tabs.rename_tab = None;
+                        self.tabs.rename_focus_pending = false;
                         self.tabs.tab_action_error = None;
                     }
                     Err(error) => self.tabs.tab_action_error = Some(error.to_string()),
@@ -270,6 +426,20 @@ impl SoulSnipApp {
 }
 
 impl DocumentSession {
+    pub(super) fn saved_folder(&self) -> Option<&std::path::Path> {
+        use std::path::Path;
+
+        self.canvas
+            .review_workspace
+            .as_ref()
+            .filter(|workspace| workspace.has_saved_image())
+            .and_then(|workspace| workspace.directory())
+            .or_else(|| {
+                let parent = self.canvas.last_saved_path.as_deref()?.parent()?;
+                Some(if parent.as_os_str().is_empty() { Path::new(".") } else { parent })
+            })
+    }
+
     pub(super) fn save_review_to_disk(
         &mut self,
         config: &SoulSnipConfig,
@@ -307,17 +477,108 @@ impl DocumentSession {
         }
     }
 
+    fn rebase_managed_paths(&mut self, old_root: &std::path::Path, new_root: &std::path::Path) {
+        if let Some(path) = &mut self.canvas.last_saved_path {
+            rebase_path_prefix(path, old_root, new_root);
+        }
+        if let Some(
+            crate::manifest::ManifestExportOutcome::Generated { written_path: Some(path), .. }
+            | crate::manifest::ManifestExportOutcome::BypassedEmptyNotes {
+                skipped_path: Some(path),
+                ..
+            },
+        ) = &mut self.review_margin.last_exported_manifest
+        {
+            rebase_path_prefix(path, old_root, new_root);
+        }
+        if let Some(receipt) = &mut self.review_margin.last_quick_copy_receipt {
+            rebase_path_prefix(&mut receipt.saved_png_path, old_root, new_root);
+            if let Some(path) = &mut receipt.saved_md_path {
+                rebase_path_prefix(path, old_root, new_root);
+            }
+        }
+    }
+
     pub fn rename(&mut self, raw: &str) -> Result<(), crate::smart_png::SmartPngError> {
         let name = crate::review_documents::ReviewWorkspace::normalize_image_name(raw)?;
         if let Some(workspace) = &mut self.canvas.review_workspace {
+            let old_root = workspace.directory().map(std::path::Path::to_path_buf);
             workspace.rename(&name)?;
+            let new_root = workspace.directory().map(std::path::Path::to_path_buf);
+            if let (Some(old_root), Some(new_root)) = (old_root, new_root)
+                && old_root != new_root
+            {
+                self.rebase_managed_paths(&old_root, &new_root);
+            }
+            self.canvas.document_name = format!("{name}.png");
+            self.review_margin.export_base_name = name;
+            self.has_user_content = true;
+            return Ok(());
+        }
+        if let Some(old_path) = self.canvas.last_saved_path.clone()
+            && let Ok(meta) = std::fs::symlink_metadata(&old_path)
+        {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & 0x400 != 0 {
+                    return Err(crate::smart_png::SmartPngError::IoError(
+                        "Cannot rename a redirected file.".into(),
+                    ));
+                }
+            }
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(crate::smart_png::SmartPngError::IoError(
+                    "Only regular saved image files can be renamed.".into(),
+                ));
+            }
+            let parent = match old_path.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => parent,
+                _ => std::path::Path::new("."),
+            };
+            let new_filename = format!("{name}.png");
+            let new_path = parent.join(&new_filename);
+            if old_path != new_path {
+                let case_only = cfg!(windows)
+                    && old_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|old_name| old_name.eq_ignore_ascii_case(&new_filename));
+                if !case_only && std::fs::symlink_metadata(&new_path).is_ok() {
+                    return Err(crate::smart_png::SmartPngError::IoError(format!(
+                        "A file named {new_filename} already exists in this folder."
+                    )));
+                }
+                std::fs::rename(&old_path, &new_path).map_err(|error| {
+                    crate::smart_png::SmartPngError::IoError(format!(
+                        "Could not rename file: {error}"
+                    ))
+                })?;
+                self.canvas.last_saved_path = Some(new_path);
+            }
+            self.canvas.document_name = new_filename;
+            self.review_margin.export_base_name = name;
+            self.has_user_content = true;
+            return Ok(());
         }
         self.canvas.document_name = format!("{name}.png");
         self.review_margin.export_base_name = name;
-        if self.canvas.review_workspace.is_none() {
-            self.canvas.is_dirty = true;
-        }
+        self.canvas.is_dirty = true;
         self.has_user_content = true;
         Ok(())
+    }
+}
+
+fn rebase_path_prefix(
+    path: &mut std::path::PathBuf,
+    old_root: &std::path::Path,
+    new_root: &std::path::Path,
+) {
+    let stripped_path = crate::config::strip_verbatim_prefix(path);
+    let stripped_old = crate::config::strip_verbatim_prefix(old_root);
+    if let Ok(rel) = path.strip_prefix(old_root) {
+        *path = new_root.join(rel);
+    } else if let Ok(rel) = stripped_path.strip_prefix(&stripped_old) {
+        *path = crate::config::strip_verbatim_prefix(new_root).join(rel);
     }
 }

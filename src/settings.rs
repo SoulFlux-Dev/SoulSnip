@@ -538,7 +538,7 @@ fn system_explorer_path() -> Result<PathBuf, String> {
 }
 
 #[cfg(windows)]
-fn open_folder(path: &Path) -> Result<(), String> {
+pub(crate) fn open_folder(path: &Path) -> Result<(), String> {
     #[cfg(test)]
     if crate::native_test_io_disabled() {
         return Err("Native folder opening is disabled by the restricted test runner".into());
@@ -565,7 +565,7 @@ fn portable_folder_command(path: &Path) -> std::process::Command {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn open_folder(path: &Path) -> Result<(), String> {
+pub(crate) fn open_folder(path: &Path) -> Result<(), String> {
     #[cfg(test)]
     if crate::native_test_io_disabled() {
         return Err("Native folder opening is disabled by the restricted test runner".into());
@@ -585,7 +585,7 @@ fn open_folder(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn open_folder(_path: &Path) -> Result<(), String> {
+pub(crate) fn open_folder(_path: &Path) -> Result<(), String> {
     Err("Opening folders is unavailable on this platform.".into())
 }
 

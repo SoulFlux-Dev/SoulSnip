@@ -9,8 +9,7 @@ impl SoulSnipApp {
         for action in actions {
             let session = self.tabs.active_session_mut();
             if matches!(session.voice_memo.status_recording, RecordingStatus::Recording { .. }) {
-                self.export_notice =
-                    Some("Finish recording before changing review documents.".into());
+                self.set_persistent_notice("Finish recording before changing review documents.");
                 continue;
             }
             let before = session.canvas.review_workspace.as_ref().map(|ws| ws.generation);
@@ -65,17 +64,17 @@ impl SoulSnipApp {
                     ctx.memory_mut(|memory| memory.surrender_focus(id));
                 }
             }
-            self.export_notice = Some(match result {
-                Ok(()) => "Review document saved.".into(),
+            match result {
+                Ok(()) => self.set_transient_notice("Review document saved."),
                 Err(error) => {
                     let message = error.to_string();
                     if message.contains("Update image") {
                         session.review_margin.review_image_update_required = true;
                     }
                     session.review_margin.review_document_error = Some(message.clone());
-                    message
+                    self.set_persistent_notice(message);
                 }
-            });
+            }
             ctx.request_repaint();
         }
     }

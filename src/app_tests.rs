@@ -1330,6 +1330,26 @@ fn ux030_delete_active_workspace_restores_incoming_export_settings() {
 }
 
 #[test]
+fn tab_open_folder_uses_each_tabs_saved_location() {
+    let (mut app, root, _) = fix024_fixture();
+    assert_eq!(app.tabs.active_session().saved_folder(), None);
+
+    let copied = app.execute_quick_copy_export().unwrap();
+    assert!(copied.saved_png_path.is_file());
+    assert!(app.tabs.canvas.last_saved_path.is_none());
+    app.tabs.open_new_blank_tab(None, &mut app.chrome, &mut app.config);
+    let imported = root.join("external images").join("image.png");
+    app.tabs.canvas.last_saved_path = Some(imported.clone());
+
+    assert_eq!(app.tabs.sessions[0].saved_folder(), copied.saved_png_path.parent());
+    assert_eq!(app.tabs.active_session().saved_folder(), imported.parent());
+
+    app.tabs.canvas.last_saved_path = Some("image.png".into());
+    assert_eq!(app.tabs.active_session().saved_folder(), Some(std::path::Path::new(".")));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn unsaved_tab_close_saves_the_clicked_inactive_capture_only_after_success() {
     let (mut app, root, ctx) = fix024_fixture();
     let cached = app.tabs.canvas.export_smart_png("Clipboard.png", false).unwrap();
@@ -5673,4 +5693,169 @@ fn ux022_remember_choice_and_direct_keep_running_or_quit_policies_persist_and_ro
     assert!(!app.tray_daemon.is_registered, "QuitApplication must unregister SystemTrayDaemon");
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn rename_tab_renames_standalone_png_and_protects_existing_files() {
+    let (mut app, root, _) = fix024_fixture();
+    let old_path = root.join("old.png");
+    let conflict_path = root.join("existing.png");
+    let bytes = vec![1u8, 2, 3, 4];
+    std::fs::write(&old_path, &bytes).unwrap();
+    std::fs::write(&conflict_path, b"occupied").unwrap();
+
+    let session = app.tabs.active_session_mut();
+    session.canvas.review_workspace = None;
+    session.canvas.last_saved_path = Some(old_path.clone());
+    session.canvas.document_name = "old.png".into();
+    session.review_margin.export_base_name = "old".into();
+    session.canvas.is_dirty = false;
+
+    let id = app.tabs.active_tab_id();
+    assert!(app.tabs.rename_tab(id, "existing", &mut app.chrome).is_err());
+    assert!(old_path.is_file());
+    assert_eq!(std::fs::read(&conflict_path).unwrap(), b"occupied");
+
+    app.tabs.rename_tab(id, "renamed_shot", &mut app.chrome).unwrap();
+    let expected = root.join("renamed_shot.png");
+    assert!(!old_path.exists());
+    assert_eq!(std::fs::read(&expected).unwrap(), bytes);
+    let session = app.tabs.active_session();
+    assert_eq!(session.canvas.last_saved_path.as_deref(), Some(expected.as_path()));
+    assert_eq!(session.canvas.document_name, "renamed_shot.png");
+    assert_eq!(session.review_margin.export_base_name, "renamed_shot");
+    assert!(!session.canvas.is_dirty);
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn rename_tab_syncs_managed_folder_paths_across_duplicate_tabs() {
+    let (mut app, root, _) = fix024_fixture();
+    app.clipboard = ClipboardPipeline::new_simulated();
+    app.tabs.review_margin.export_base_name = "Initial".into();
+    app.save_active_document(None);
+
+    let first_id = app.tabs.active_tab_id();
+    let old_folder =
+        app.tabs.canvas.review_workspace.as_ref().unwrap().directory().unwrap().to_path_buf();
+    let mut duplicate = app.tabs.active_session().clone();
+    duplicate.id = app.tabs.next_tab_id;
+    app.tabs.next_tab_id += 1;
+    let dup_id = duplicate.id;
+    app.tabs.sessions.push(duplicate);
+
+    app.tabs.rename_tab(first_id, "Renamed Folder", &mut app.chrome).unwrap();
+    assert!(!old_folder.exists());
+
+    let primary = app.tabs.sessions.iter().find(|s| s.id == first_id).unwrap();
+    let dup = app.tabs.sessions.iter().find(|s| s.id == dup_id).unwrap();
+    let new_folder = primary.saved_folder().unwrap().to_path_buf();
+    assert_eq!(new_folder.file_name().and_then(|s| s.to_str()), Some("Renamed_Folder.soulsnip"));
+    assert_eq!(dup.saved_folder(), Some(new_folder.as_path()));
+    assert!(primary.canvas.last_saved_path.as_ref().unwrap().starts_with(&new_folder));
+    assert!(dup.canvas.last_saved_path.as_ref().unwrap().starts_with(&new_folder));
+    assert!(primary.canvas.last_saved_path.as_ref().unwrap().is_file());
+    assert_eq!(dup.review_margin.export_base_name, "Renamed_Folder");
+
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn qol_request_quit_prompts_for_unsaved_tabs_and_restores_from_tray() {
+    // Discard all path
+    let (mut app, root, ctx) = fix024_fixture();
+    app.clipboard = ClipboardPipeline::new_simulated();
+    app.config.window_close_behavior = WindowCloseBehavior::QuitApplication;
+    app.tray_daemon.studio_parked_in_tray = true;
+    app.native_parked_override = Some(true);
+    app.tabs.active_session_mut().has_user_content = true;
+    app.tabs.active_session_mut().canvas.is_dirty = true;
+
+    let decision = app.request_window_close(&ctx);
+    assert_eq!(decision, CloseWindowDecision::PromptOpened);
+    assert!(app.tabs.unsaved_quit_prompt);
+    assert!(!app.close_confirmed_quit);
+    assert!(!app.tray_daemon.studio_parked_in_tray);
+
+    app.native_parked_override = None;
+    ux025_frame(&mut app, &ctx, vec![]);
+    let discard = ux025_text_center(&mut app, &ctx, "Discard all");
+    ux025_click(&mut app, &ctx, discard);
+    assert!(!app.tabs.unsaved_quit_prompt);
+    assert!(app.close_confirmed_quit);
+    assert!(
+        !root.join("captures").exists()
+            || std::fs::read_dir(root.join("captures")).unwrap().next().is_none()
+    );
+    std::fs::remove_dir_all(root).unwrap();
+
+    // Save all path
+    let (mut app, root, ctx) = fix024_fixture();
+    app.clipboard = ClipboardPipeline::new_simulated();
+    app.config.window_close_behavior = WindowCloseBehavior::QuitApplication;
+    app.tabs.review_margin.export_base_name = "QuitSave".into();
+    app.tabs.active_session_mut().has_user_content = true;
+    app.tabs.active_session_mut().canvas.is_dirty = true;
+
+    assert_eq!(app.request_window_close(&ctx), CloseWindowDecision::PromptOpened);
+    ux025_frame(&mut app, &ctx, vec![]);
+    let save_all = ux025_text_center(&mut app, &ctx, "Save all");
+    ux025_click(&mut app, &ctx, save_all);
+    assert!(!app.tabs.unsaved_quit_prompt);
+    assert!(app.close_confirmed_quit);
+    let saved_folder = app.tabs.active_session().saved_folder().unwrap();
+    assert!(saved_folder.is_dir());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn qol_f2_opens_rename_modal_with_focus_and_enter_submits() {
+    let (mut app, root, ctx) = fix024_fixture();
+    app.tabs.review_margin.export_base_name = "BeforeRename".into();
+    ux025_frame(&mut app, &ctx, vec![]);
+
+    ux025_frame(&mut app, &ctx, vec![ux025_key(egui::Key::F2, egui::Modifiers::NONE)]);
+    ux025_frame(&mut app, &ctx, vec![]);
+    assert!(app.tabs.rename_tab.is_some());
+    assert_eq!(ctx.memory(|m| m.focused()), Some(egui::Id::new("soulsnip_rename_tab_input")));
+
+    ux025_frame(
+        &mut app,
+        &ctx,
+        vec![
+            egui::Event::Text("NewTabName".into()),
+            ux025_key(egui::Key::Enter, egui::Modifiers::NONE),
+        ],
+    );
+    ux025_frame(&mut app, &ctx, vec![]);
+    assert!(app.tabs.rename_tab.is_none());
+    assert_eq!(app.tabs.active_session().canvas.document_name, "NewTabName.png");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn qol_transient_notice_does_not_shrink_canvas_and_expires() {
+    let (mut app, root, ctx) = fix024_fixture();
+    app.config.show_status_bar = false;
+    ux025_frame(&mut app, &ctx, vec![]);
+    ux025_frame(&mut app, &ctx, vec![]);
+    let base_h = app.tabs.active_session().canvas.viewport.last_viewport_rect.unwrap().height();
+
+    app.set_transient_notice("Copied to clipboard.");
+    ux025_frame(&mut app, &ctx, vec![]);
+    let toast_h = app.tabs.active_session().canvas.viewport.last_viewport_rect.unwrap().height();
+    assert_eq!(toast_h, base_h);
+    assert!(app.export_notice.is_some());
+
+    app.export_notice_expires_at =
+        Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+    ux025_frame(&mut app, &ctx, vec![]);
+    assert!(app.export_notice.is_none());
+
+    app.set_persistent_notice("Save failed: boom");
+    ux025_frame(&mut app, &ctx, vec![]);
+    assert_eq!(app.export_notice.as_deref(), Some("Save failed: boom"));
+    assert!(app.export_notice_expires_at.is_none());
+    std::fs::remove_dir_all(root).unwrap();
 }

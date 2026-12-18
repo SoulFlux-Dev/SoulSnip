@@ -8,6 +8,7 @@ fn ux030_workspace_lock_excludes_writers_and_releases_after_failure() {
     let (mut canvas, mut margin, config, mut clipboard, root) = fixture();
     copy_document(&mut canvas, &mut margin, &config, &mut clipboard).unwrap();
     let mut workspace = canvas.review_workspace.clone().unwrap();
+    let original_folder = workspace.root().unwrap().to_path_buf();
     let lock = WorkspaceLock::acquire(&workspace).unwrap();
     assert!(WorkspaceLock::acquire(&workspace).is_err());
     let mut concurrent = workspace.clone();
@@ -15,8 +16,15 @@ fn ux030_workspace_lock_excludes_writers_and_releases_after_failure() {
     drop(lock);
     TEST_WRITE_FAILURE.with(|fault| *fault.borrow_mut() = Some(CATALOG.into()));
     assert!(workspace.rename("Retry").is_err());
+    assert!(original_folder.is_dir());
+    assert_eq!(workspace.root().unwrap(), original_folder.as_path());
     workspace.rename("Retry").unwrap();
     assert_eq!(workspace.display_name.as_deref(), Some("Retry"));
+    assert!(!original_folder.exists());
+    assert_eq!(
+        workspace.root().unwrap().file_name().and_then(|s| s.to_str()),
+        Some("Retry.soulsnip")
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -105,10 +113,16 @@ fn ux030_rename_is_transactional_preserves_references_and_reads_legacy_catalogs(
     let (mut canvas, mut margin, config, mut clipboard, root) = fixture();
     copy(&mut canvas, &mut margin, &config, &mut clipboard);
     let mut workspace = canvas.review_workspace.clone().unwrap();
+    let old_folder = workspace.root().unwrap().to_path_buf();
     let docs = workspace.documents.clone();
     let mut stale = workspace.clone();
     workspace.rename("A custom name.PNG").unwrap();
     assert_eq!(workspace.display_name.as_deref(), Some("A_custom_name"));
+    assert!(!old_folder.exists());
+    assert_eq!(
+        workspace.directory().unwrap().file_name().and_then(|s| s.to_str()),
+        Some("A_custom_name.soulsnip")
+    );
     assert_eq!(workspace.documents, docs);
     assert!(stale.rename("Stale rename").is_err());
     assert!(workspace.rename("/ :").is_err());
@@ -127,13 +141,16 @@ fn ux030_delete_checks_ownership_extension_and_stale_catalog_before_removing_con
     let (mut canvas, mut margin, config, mut clipboard, root) = fixture();
     copy(&mut canvas, &mut margin, &config, &mut clipboard);
     let mut workspace = canvas.review_workspace.clone().unwrap();
-    let folder = workspace.root().unwrap().to_path_buf();
+    let old_folder = workspace.root().unwrap().to_path_buf();
     let source = root.join("source.png");
     fs::write(&source, b"original source").unwrap();
-    fs::create_dir(folder.join("context")).unwrap();
-    fs::write(folder.join("context/notes.txt"), b"context").unwrap();
+    fs::create_dir(old_folder.join("context")).unwrap();
+    fs::write(old_folder.join("context/notes.txt"), b"context").unwrap();
     let stale = workspace.clone();
     workspace.rename("Renamed").unwrap();
+    assert!(!old_folder.exists());
+    let folder = workspace.root().unwrap().to_path_buf();
+    assert_eq!(folder.file_name().and_then(|s| s.to_str()), Some("Renamed.soulsnip"));
     assert!(stale.delete_directory().is_err());
     fs::write(folder.join("workspace.id"), b"wrong-owner").unwrap();
     assert!(workspace.delete_directory().is_err());
@@ -1115,4 +1132,31 @@ fn ux027_create_retains_inspection_view_blanks_review_and_preserves_prior_edits_
     assert_eq!(reopened.overview_notes, "Keep these prior review notes");
     assert_eq!(reopened.scene.annotations[0].comment, "Keep this prior comment");
     assert_eq!(reopened.bake_redacted_image(), image);
+}
+
+#[test]
+fn ux030_rename_moves_folder_with_collision_suffix_and_case_only_rename() {
+    let (mut canvas, mut margin, config, mut clipboard, root) = fixture();
+    save_document(&mut canvas, &mut margin, &config, &mut clipboard).unwrap();
+    let mut workspace = canvas.review_workspace.clone().unwrap();
+    let existing = config.destination_directory().join("Target.soulsnip");
+    fs::create_dir_all(&existing).unwrap();
+    fs::write(existing.join("keep.txt"), b"existing folder").unwrap();
+
+    workspace.rename("Target").unwrap();
+    let renamed = workspace.directory().unwrap().to_path_buf();
+    assert_eq!(renamed.file_name().and_then(|s| s.to_str()), Some("Target-1.soulsnip"));
+    assert_eq!(fs::read(existing.join("keep.txt")).unwrap(), b"existing folder");
+
+    let reopened = open_managed(&workspace.catalog_path().unwrap()).unwrap().unwrap();
+    assert_eq!(reopened.document_name, "Target.png");
+
+    #[cfg(windows)]
+    {
+        workspace.rename("target-1").unwrap();
+        let cased = workspace.directory().unwrap().to_path_buf();
+        assert_eq!(cased.file_name().and_then(|s| s.to_str()), Some("target-1.soulsnip"));
+        assert!(cased.join("catalog.json").is_file());
+    }
+    fs::remove_dir_all(root).unwrap();
 }

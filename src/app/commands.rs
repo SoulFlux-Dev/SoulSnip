@@ -39,7 +39,7 @@ impl SoulSnipApp {
                     | TrayDaemonAction::CaptureScrollbarAuto { .. }
             )
         {
-            self.export_notice = Some(crate::capture::ALPHA_CAPABILITY_NOTE.to_owned());
+            self.set_persistent_notice(crate::capture::ALPHA_CAPABILITY_NOTE);
             return;
         }
         let fallback_vp = self
@@ -194,7 +194,7 @@ impl SoulSnipApp {
         event: crate::capture::DaemonCaptureEvent,
     ) -> Option<SnipOverlayOutcome> {
         if !crate::capture::desktop_integration_enabled() {
-            self.export_notice = Some(crate::capture::ALPHA_CAPABILITY_NOTE.to_owned());
+            self.set_persistent_notice(crate::capture::ALPHA_CAPABILITY_NOTE);
             return None;
         }
         let monitors = self.hotkey_daemon.monitors.clone();
@@ -426,7 +426,7 @@ impl SoulSnipApp {
                     &mut self.config,
                 );
                 if self.tabs.active_tab_id() != incoming_id {
-                    self.export_notice = Some("Capture retained in a Pending capture tab. Resolve the save conflict, then select that tab to open it. Nothing was copied.".into());
+                    self.set_persistent_notice("Capture retained in a Pending capture tab. Resolve the save conflict, then select that tab to open it. Nothing was copied.");
                     ctx.request_repaint();
                     return;
                 }
@@ -483,7 +483,7 @@ impl SoulSnipApp {
                     | TopBarCommand::CycleWindowCloseBehavior
             )
         {
-            self.export_notice = Some(crate::capture::ALPHA_CAPABILITY_NOTE.to_owned());
+            self.set_persistent_notice(crate::capture::ALPHA_CAPABILITY_NOTE);
             return;
         }
         let capture_target = ctx
@@ -536,9 +536,9 @@ impl SoulSnipApp {
                     match self.copy_prompt_bundle_as_files() {
                         Ok(receipt) => {
                             self.pending_clipboard_flush |= receipt.clipboard_receipt.is_some();
-                            self.export_notice = Some("Copied PNG and Markdown files. Paste or attach both to your review.".into());
+                            self.set_transient_notice("Copied PNG and Markdown files. Paste or attach both to your review.");
                         }
-                        Err(error) => self.export_notice = Some(format!("Copy failed: {error}")),
+                        Err(error) => self.set_persistent_notice(format!("Copy failed: {error}")),
                     }
                     return;
                 }
@@ -569,7 +569,7 @@ impl SoulSnipApp {
                 ) {
                     Ok(receipt) => self.report_clipboard_result(Ok(receipt)),
                     Err(error) => {
-                        self.export_notice = Some(format!("Copy Prompt Only failed: {error}"))
+                        self.set_persistent_notice(format!("Copy Prompt Only failed: {error}"))
                     }
                 }
             }
@@ -582,7 +582,7 @@ impl SoulSnipApp {
                 let bypassed = outcome.is_bypassed();
                 session.review_margin.last_exported_manifest = Some(outcome);
                 if bypassed {
-                    self.export_notice = Some("Manifest skipped: no review notes.".into());
+                    self.set_persistent_notice("Manifest skipped: no review notes.");
                 } else {
                     self.config.apply_router_bounds(&self.path_router);
                     self.save_active_document(None);
@@ -641,8 +641,8 @@ impl SoulSnipApp {
                             None
                         })
                     }
-                    Ok(None) => self.export_notice = Some("Save cancelled.".into()),
-                    Err(error) => self.export_notice = Some(format!("Save failed: {error}")),
+                    Ok(None) => self.set_transient_notice("Save cancelled."),
+                    Err(error) => self.set_persistent_notice(format!("Save failed: {error}")),
                 }
             }
             TopBarCommand::OpenDocument => {
@@ -654,15 +654,15 @@ impl SoulSnipApp {
                         Ok(Some(path)) => {
                             match self.open_selected_document_path(&path, viewport_rect) {
                                 Ok(()) => {
-                                    self.export_notice = Some(format!("Opened {}", path.display()))
+                                    self.set_transient_notice(format!("Opened {}", path.display()))
                                 }
                                 Err(error) => {
-                                    self.export_notice = Some(format!("Open failed: {error}"))
+                                    self.set_persistent_notice(format!("Open failed: {error}"))
                                 }
                             }
                         }
-                        Ok(None) => self.export_notice = Some("Open cancelled.".into()),
-                        Err(error) => self.export_notice = Some(format!("Open failed: {error}")),
+                        Ok(None) => self.set_transient_notice("Open cancelled."),
+                        Err(error) => self.set_persistent_notice(format!("Open failed: {error}")),
                     }
                     return;
                 }
@@ -671,10 +671,10 @@ impl SoulSnipApp {
                     if let Some(path) = self.open_document_selection.take() {
                         match self.open_selected_document_path(&path, viewport_rect) {
                             Ok(()) => {
-                                self.export_notice = Some(format!("Opened {}", path.display()))
+                                self.set_transient_notice(format!("Opened {}", path.display()))
                             }
                             Err(error) => {
-                                self.export_notice = Some(format!("Open failed: {error}"))
+                                self.set_persistent_notice(format!("Open failed: {error}"))
                             }
                         }
                         return;
@@ -709,7 +709,7 @@ impl SoulSnipApp {
                                     ReviewMarginState::new(session.review_margin.width);
                                 session.restore_image_name();
                             }
-                            Err(error) => self.export_notice = Some(error.to_string()),
+                            Err(error) => self.set_persistent_notice(error.to_string()),
                         }
                     } else {
                         session.canvas.apply_topbar_command(&cmd, viewport_rect);
@@ -925,11 +925,12 @@ impl SoulSnipApp {
             return;
         }
         if ctx.input(|i| i.viewport().close_requested()) && !self.close_confirmed_quit {
-            if self.tabs.unsaved_close_tab.is_some() {
+            if self.tabs.unsaved_close_tab.is_some() || self.tabs.unsaved_quit_prompt {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 return;
             }
             self.tabs.rename_tab = None;
+            self.tabs.rename_focus_pending = false;
             self.tabs.delete_tab = None;
             self.request_window_close(ctx);
             return;
@@ -940,6 +941,17 @@ impl SoulSnipApp {
         }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::Comma)) {
             self.open_settings(ctx);
+            return;
+        }
+        if !ctx.egui_wants_keyboard_input()
+            && !self.close_prompt_open
+            && !self.quick_guide_open
+            && !self.about_dialog_open
+            && !self.snip_overlay.is_active()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+        {
+            let id = self.tabs.active_tab_id();
+            self.tabs.open_rename_tab(id);
             return;
         }
         self.poll_clipboard_results();
