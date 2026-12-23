@@ -19,6 +19,7 @@ impl CanvasRasterSurface {
             texture_handle: None,
             pasted_layers: Vec::new(),
             selected_pasted_layer_id: None,
+            mosaic_cache: RedactionMosaicCache::default(),
         }
     }
 
@@ -40,6 +41,7 @@ impl CanvasRasterSurface {
             texture_handle: None,
             pasted_layers: Vec::new(),
             selected_pasted_layer_id: None,
+            mosaic_cache: RedactionMosaicCache::default(),
         }
     }
 
@@ -58,6 +60,7 @@ impl CanvasRasterSurface {
         self.base_image_offset = Pos2::ZERO;
         self.image_data = image;
         self.texture_handle = None;
+        self.mosaic_cache.clear();
     }
 
     /// Clears all movable pasted image layers, deselects `selected_pasted_layer_id`, and invalidates `texture_handle`.
@@ -65,11 +68,13 @@ impl CanvasRasterSurface {
         self.pasted_layers.clear();
         self.selected_pasted_layer_id = None;
         self.texture_handle = None;
+        self.mosaic_cache.clear();
     }
 
     /// Invalidates the cached GPU texture handle so the next frame re-uploads `self.image_data`.
     pub fn invalidate_texture(&mut self) {
         self.texture_handle = None;
+        self.mosaic_cache.clear();
     }
 
     /// Ensures GPU/CPU `TextureHandle`s are initialized for the canvas document bitmap and all movable pasted image layers.
@@ -183,6 +188,7 @@ impl CanvasRasterSurface {
                 pixels,
             };
             self.texture_handle = None;
+            self.mosaic_cache.clear();
             if self.pasted_layers.is_empty() && self.base_image_offset == Pos2::ZERO {
                 self.base_image_data = self.image_data.clone();
             }
@@ -228,6 +234,7 @@ impl CanvasRasterSurface {
     pub fn rebuild_canvas_image_from_base(&mut self, new_w: usize, new_h: usize) {
         if self.base_image_offset == Pos2::ZERO && self.base_image_data.size == [new_w, new_h] {
             self.image_data = self.base_image_data.clone();
+            self.mosaic_cache.clear();
             return;
         }
         let mut pixels = vec![DEFAULT_SKETCHPAD_BG_COLOR; new_w * new_h];
@@ -257,6 +264,7 @@ impl CanvasRasterSurface {
             source_size: vec2(new_w as f32, new_h as f32),
             pixels,
         };
+        self.mosaic_cache.clear();
     }
 
     /// Synchronizes `self.base_image_data` with `self.image_data` after applying or unapplying a `CanvasCommand::PatchImageRegion`.
@@ -515,6 +523,36 @@ impl CanvasRasterSurface {
                 (a_sum / count) as u8,
             ),
         }
+    }
+
+    pub(crate) fn with_cached_pixelated_mosaic_cells<R>(
+        &self,
+        id: AnnotationId,
+        doc_rect: Rect,
+        block_size: u32,
+        f: impl FnOnce(&[RedactionMosaicCell]) -> R,
+    ) -> R {
+        let key = (
+            id,
+            [
+                doc_rect.min.x.to_bits(),
+                doc_rect.min.y.to_bits(),
+                doc_rect.max.x.to_bits(),
+                doc_rect.max.y.to_bits(),
+            ],
+            block_size,
+            self.image_data.size[0],
+            self.image_data.size[1],
+        );
+        let mut cache = self.mosaic_cache.entries.borrow_mut();
+        if !cache.contains_key(&key) {
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            let cells = Self::compute_pixelated_mosaic_cells(&self.image_data, doc_rect, block_size);
+            cache.insert(key, cells);
+        }
+        f(cache.get(&key).map(Vec::as_slice).unwrap_or(&[]))
     }
 
     /// Computes the non-destructive pixelated mosaic grid cells over `doc_rect` by sampling `image`.

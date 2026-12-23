@@ -627,6 +627,18 @@ impl VoiceMemoState {
         &self.input_devices
     }
 
+    pub(crate) fn needs_input_sync(
+        &self,
+        inventory: &AudioInputDevices,
+        preferred_id: Option<&str>,
+        any_recording: bool,
+    ) -> bool {
+        self.input_selection_locked != any_recording
+            || (!matches!(self.status_recording, RecordingStatus::Recording { .. })
+                && (self.preferred_input_id.as_deref() != preferred_id
+                    || self.input_devices != *inventory))
+    }
+
     pub(crate) fn sync_input_devices(&mut self, inventory: &AudioInputDevices) {
         if !matches!(self.status_recording, RecordingStatus::Recording { .. })
             && self.input_devices != *inventory

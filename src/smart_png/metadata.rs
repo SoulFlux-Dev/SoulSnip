@@ -239,7 +239,9 @@ impl SmartPngMetadata {
             .iter()
             .any(|item| matches!(item.kind, AnnotationKind::Redaction { .. }));
         let baked_recovery = has_redactions.then(|| canvas.bake_redacted_image());
-        let clean_png_b64 = if include_clean_png || comments::preserves_layer_identity(canvas) {
+        let needs_clean_recovery = !canvas.raster.pasted_layers.is_empty()
+            && (include_clean_png || comments::preserves_layer_identity(canvas));
+        let clean_png_b64 = if needs_clean_recovery {
             let safe_image = Self::recovery_base(canvas, baked_recovery.as_ref());
             let clean_bytes = encode_color_image_to_png(&safe_image)?;
             Some(encode_base64(&clean_bytes))
@@ -390,7 +392,7 @@ impl SmartPngMetadata {
         Ok(())
     }
 
-    pub(super) fn validate_geometry(&self) -> Result<(), SmartPngError> {
+    pub(crate) fn validate_geometry(&self) -> Result<(), SmartPngError> {
         validate_image_dimensions(self.image_width as usize, self.image_height as usize)?;
         let bounded = |value: f32| value.is_finite() && value.abs() <= MAX_IMAGE_SIDE as f32;
         if !self.zoom.is_finite()

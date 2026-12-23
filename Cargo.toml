@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "soulsnip"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 description = "SoulSnip standalone Rust image annotation and Smart PNG studio with custom CSD window chrome"
 license = "MIT OR Apache-2.0"

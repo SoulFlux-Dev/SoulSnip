@@ -457,12 +457,12 @@ impl DocumentSession {
             clipboard,
         )?;
         let workspace = self.canvas.review_workspace.as_ref().unwrap();
-        let (path, bytes) = workspace.active_smart_png()?;
+        let path = workspace.active_smart_png_path()?;
         self.canvas.document_name = workspace
             .image_name()
             .unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
         self.canvas.last_saved_path = Some(path.clone());
-        self.canvas.last_saved_smart_png = Some(bytes);
+        self.canvas.last_saved_smart_png = None;
         self.canvas.history.mark_saved();
         self.canvas.is_dirty = false;
         Ok(path)

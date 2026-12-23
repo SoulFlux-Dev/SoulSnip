@@ -1372,12 +1372,47 @@ impl CanvasCommand {
             | Self::ReorderAnnotation { .. } => {}
         }
     }
+
+    /// Returns `true` when this command can alter the baked raster image (pixels, bounds,
+    /// pasted layers, redactions, or position/size of redaction masks).
+    pub fn affects_baked_image(&self) -> bool {
+        match self {
+            Self::EditComment { .. }
+            | Self::EditOverviewNotes { .. }
+            | Self::AttachedComment { .. }
+            | Self::UpdateOverviewLinks { .. }
+            | Self::UpdateAnnotationGrouping { .. }
+            | Self::UpdateStatusStampKind { .. }
+            | Self::UpdateStyle { .. }
+            | Self::ReshapeSegment { .. } => false,
+            Self::AddAnnotation { item, .. } | Self::DeleteAnnotation { item, .. } => {
+                matches!(item.kind, AnnotationKind::Redaction { .. })
+            }
+            Self::ClearAnnotations { removed_items, .. } => removed_items
+                .iter()
+                .any(|item| matches!(item.kind, AnnotationKind::Redaction { .. })),
+            Self::WithRetiredComments { command, .. }
+            | Self::WithAnnotationGrouping { command, .. } => command.affects_baked_image(),
+            Self::ResizeCanvas { .. }
+            | Self::WithCanvasBounds { .. }
+            | Self::PatchImageRegion { .. }
+            | Self::AddPastedImageLayer { .. }
+            | Self::DeletePastedImageLayer { .. }
+            | Self::MovePastedImageLayer { .. }
+            | Self::ResizePastedImageLayer { .. }
+            | Self::UpdateRedactionMode { .. }
+            | Self::MoveAnnotation { .. }
+            | Self::ResizeAnnotation { .. }
+            | Self::ReorderAnnotation { .. } => true,
+        }
+    }
 }
 
 /// Bounded command-pattern vector undo/redo stack with clean/dirty state tracking.
 #[derive(Clone, Debug)]
 pub struct UndoHistoryStack {
     change_revision: u64,
+    raster_revision: u64,
     pub undo_stack: Vec<CanvasCommand>,
     pub redo_stack: Vec<CanvasCommand>,
     pub max_entries: usize,
@@ -1425,6 +1460,7 @@ impl UndoHistoryStack {
     pub fn new(max_entries: usize) -> Self {
         Self {
             change_revision: 0,
+            raster_revision: 0,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             max_entries: max_entries.max(1),
@@ -1450,6 +1486,14 @@ impl UndoHistoryStack {
         self.change_revision
     }
 
+    pub fn raster_revision(&self) -> u64 {
+        self.raster_revision
+    }
+
+    pub fn bump_raster_revision(&mut self) {
+        self.raster_revision = self.raster_revision.saturating_add(1);
+    }
+
     /// Returns the number of commands currently on the redo stack.
     pub fn redo_count(&self) -> usize {
         self.redo_stack.len()
@@ -1468,6 +1512,7 @@ impl UndoHistoryStack {
     /// Resets both undo and redo stacks and marks the current state as clean (`saved_undo_depth = Some(0)`).
     pub fn clear(&mut self) {
         self.change_revision = self.change_revision.saturating_add(1);
+        self.raster_revision = self.raster_revision.saturating_add(1);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.saved_undo_depth = Some(0);
@@ -1487,6 +1532,9 @@ impl UndoHistoryStack {
     /// the oldest entry if `max_entries` is exceeded.
     pub fn push_executed(&mut self, command: CanvasCommand) {
         self.change_revision = self.change_revision.saturating_add(1);
+        if command.affects_baked_image() {
+            self.raster_revision = self.raster_revision.saturating_add(1);
+        }
         let at_saved_boundary = self.is_at_saved_state();
         if let Some(saved_depth) = self.saved_undo_depth
             && saved_depth > self.undo_stack.len()
@@ -1540,6 +1588,9 @@ impl UndoHistoryStack {
     pub fn undo(&mut self, scene: &mut AnnotationScene) -> Option<CanvasCommand> {
         let cmd = self.undo_stack.pop()?;
         self.change_revision = self.change_revision.saturating_add(1);
+        if cmd.affects_baked_image() {
+            self.raster_revision = self.raster_revision.saturating_add(1);
+        }
         cmd.unapply(scene);
         self.redo_stack.push(cmd.clone());
         Some(cmd)
@@ -1549,6 +1600,9 @@ impl UndoHistoryStack {
     pub fn redo(&mut self, scene: &mut AnnotationScene) -> Option<CanvasCommand> {
         let cmd = self.redo_stack.pop()?;
         self.change_revision = self.change_revision.saturating_add(1);
+        if cmd.affects_baked_image() {
+            self.raster_revision = self.raster_revision.saturating_add(1);
+        }
         cmd.apply(scene);
         self.undo_stack.push(cmd.clone());
         Some(cmd)
@@ -1562,6 +1616,9 @@ impl UndoHistoryStack {
     ) -> Option<CanvasCommand> {
         let cmd = self.undo_stack.pop()?;
         self.change_revision = self.change_revision.saturating_add(1);
+        if cmd.affects_baked_image() {
+            self.raster_revision = self.raster_revision.saturating_add(1);
+        }
         cmd.unapply_with_overview(scene, overview_notes);
         self.redo_stack.push(cmd.clone());
         Some(cmd)
@@ -1575,6 +1632,9 @@ impl UndoHistoryStack {
     ) -> Option<CanvasCommand> {
         let cmd = self.redo_stack.pop()?;
         self.change_revision = self.change_revision.saturating_add(1);
+        if cmd.affects_baked_image() {
+            self.raster_revision = self.raster_revision.saturating_add(1);
+        }
         cmd.apply_with_overview(scene, overview_notes);
         self.undo_stack.push(cmd.clone());
         Some(cmd)
@@ -1588,6 +1648,7 @@ impl UndoHistoryStack {
             return;
         }
         self.change_revision = self.change_revision.saturating_add(1);
+        self.raster_revision = self.raster_revision.saturating_add(1);
         for cmd in self.undo_stack.iter_mut().rev() {
             if matches!(cmd, CanvasCommand::ResizeCanvas { .. }) {
                 break;

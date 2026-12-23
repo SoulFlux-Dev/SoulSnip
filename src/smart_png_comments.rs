@@ -110,7 +110,7 @@ impl SmartPngMetadata {
         Ok(notes)
     }
 
-    pub(super) fn validate_attached_comments(&self) -> Result<(), SmartPngError> {
+    pub(crate) fn validate_attached_comments(&self) -> Result<(), SmartPngError> {
         if !crate::canvas::AnnotationScene::valid_comment_identities(
             self.annotations.iter().map(|item| item.id),
             self.pasted_layers

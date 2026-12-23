@@ -4,8 +4,7 @@ use std::path::Path;
 
 use super::{
     SmartPngContainerReceipt, SmartPngError, decode_color_image_from_png,
-    encode_color_image_to_png, ensure_standard_png_filename, inspect_smart_png_container,
-    validate_standard_png_filename,
+    ensure_standard_png_filename, inspect_smart_png_container, validate_standard_png_filename,
 };
 use crate::canvas::CanvasState;
 
@@ -68,7 +67,7 @@ pub struct QuickCopyExportReceipt {
 pub struct ReviewExportIdentity {
     pub image_path: std::path::PathBuf,
     pub dimensions: [usize; 2],
-    pub source_png: Vec<u8>,
+    pub source_pixels: crate::review_documents::PixelDigest,
     pub coordinate_scale: [f32; 2],
 }
 
@@ -136,13 +135,13 @@ impl ExportCoordinator {
         let mut aligned = canvas.clone();
         aligned.sync_auto_canvas_bounds();
         aligned.ensure_document_resolution_image();
-        let source = aligned.bake_redacted_image();
-        let source_png = encode_color_image_to_png(&source)?;
+        let source_pixels = crate::review_documents::source_pixel_digest(&aligned);
         let identity = if let Some(workspace) = &canvas.review_workspace {
             workspace.prompt_identity(canvas)?
         } else if let Some(identity) = &review_margin.last_export_identity {
             identity.clone()
         } else if let Some(path) = &canvas.last_saved_path {
+            let source = aligned.bake_redacted_image();
             let bytes = std::fs::read(path).map_err(|_| {
                 SmartPngError::IoError(
                     "Export this tab's image first, then copy the prompt.".into(),
@@ -154,7 +153,7 @@ impl ExportCoordinator {
             ReviewExportIdentity {
                 image_path: path.clone(),
                 dimensions: source.size,
-                source_png: source_png.clone(),
+                source_pixels,
                 coordinate_scale: [1.0, 1.0],
             }
         } else {
@@ -162,7 +161,7 @@ impl ExportCoordinator {
                 "Export this tab's image first, then copy the prompt.".into(),
             ));
         };
-        if identity.source_png != source_png {
+        if identity.source_pixels != source_pixels {
             return Err(SmartPngError::IoError("The image changed since its last export. Export the current image before copying its prompt.".into()));
         }
         let mut view =

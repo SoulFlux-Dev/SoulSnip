@@ -363,6 +363,9 @@ struct Win32TrayInner {
 struct Win32TrayIconHandle {
     shared: std::sync::Arc<Win32TrayShared>,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    repaint_attached: std::sync::atomic::AtomicBool,
+    #[cfg(all(target_os = "windows", not(test)))]
+    wake_event: isize,
 }
 
 impl std::fmt::Debug for Win32TrayIconHandle {
@@ -380,6 +383,19 @@ impl PartialEq for Win32TrayIconHandle {
 impl Eq for Win32TrayIconHandle {}
 
 impl Win32TrayIconHandle {
+    fn signal_worker(&self) {
+        #[cfg(all(target_os = "windows", not(test)))]
+        if self.wake_event != 0 {
+            // SAFETY: `wake_event` is an owned Win32 event handle alive until `Drop` joins the worker.
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(
+                    windows::Win32::Foundation::HANDLE(self.wake_event as *mut std::ffi::c_void),
+                );
+            }
+        }
+        self.shared.cond.notify_all();
+    }
+
     fn new(
         tooltip: String,
         air_gapped_mode: bool,
@@ -402,7 +418,28 @@ impl Win32TrayIconHandle {
             cond: std::sync::Condvar::new(),
         });
 
-        let handle = std::sync::Arc::new(Self { shared, worker: std::sync::Mutex::new(None) });
+        #[cfg(all(target_os = "windows", not(test)))]
+        let wake_event = {
+            // SAFETY: Creates an unnamed auto-reset event handle owned by this tray handle.
+            unsafe {
+                windows::Win32::System::Threading::CreateEventW(
+                    None,
+                    false,
+                    false,
+                    windows::core::PCWSTR::null(),
+                )
+                .map(|h| h.0 as isize)
+                .unwrap_or(0)
+            }
+        };
+
+        let handle = std::sync::Arc::new(Self {
+            shared,
+            worker: std::sync::Mutex::new(None),
+            repaint_attached: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(target_os = "windows", not(test)))]
+            wake_event,
+        });
 
         #[cfg(all(target_os = "windows", not(test)))]
         handle.ensure_worker_thread_started();
@@ -420,9 +457,10 @@ impl Win32TrayIconHandle {
             return;
         }
         let shared = std::sync::Arc::clone(&self.shared);
+        let wake_event = self.wake_event;
         if let Ok(join_handle) = std::thread::Builder::new()
             .name("soulsnip-win32-tray".to_owned())
-            .spawn(move || run_win32_tray_worker(shared))
+            .spawn(move || run_win32_tray_worker(shared, wake_event))
         {
             *guard = Some(join_handle);
         }
@@ -439,16 +477,20 @@ impl Win32TrayIconHandle {
             inner.menu_entries = menu_entries;
             inner.config_generation = inner.config_generation.saturating_add(1);
         }
-        self.shared.cond.notify_all();
+        self.signal_worker();
     }
 
     fn set_repaint_ctx(&self, ctx: egui::Context) {
+        if self.repaint_attached.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if let Ok(mut inner) = self.shared.state.lock() {
             inner.repaint_ctx = Some(ctx);
+            self.repaint_attached.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         #[cfg(all(target_os = "windows", not(test)))]
         self.ensure_worker_thread_started();
-        self.shared.cond.notify_all();
+        self.signal_worker();
     }
 
     fn drain_incoming_events(&self) -> Vec<Win32TrayIncomingEvent> {
@@ -467,11 +509,20 @@ impl Drop for Win32TrayIconHandle {
             inner.shutdown = true;
             inner.config_generation = inner.config_generation.saturating_add(1);
         }
-        self.shared.cond.notify_all();
+        self.signal_worker();
         if let Ok(mut guard) = self.worker.lock()
             && let Some(join_handle) = guard.take()
         {
             let _ = join_handle.join();
+        }
+        #[cfg(all(target_os = "windows", not(test)))]
+        if self.wake_event != 0 {
+            // SAFETY: Worker has been joined; close the owned event handle once.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(self.wake_event as *mut std::ffi::c_void),
+                );
+            }
         }
     }
 }
@@ -718,17 +769,17 @@ unsafe extern "system" fn tray_message_wnd_proc(
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
-fn run_win32_tray_worker(shared: std::sync::Arc<Win32TrayShared>) {
-    use windows::Win32::Foundation::{HINSTANCE, HWND};
+fn run_win32_tray_worker(shared: std::sync::Arc<Win32TrayShared>, wake_event: isize) {
+    use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
         NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
         Shell_NotifyIconW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, TranslateMessage, WINDOW_STYLE, WNDCLASSW, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, MSG, MWMO_INPUTAVAILABLE,
+        MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
+        TranslateMessage, WINDOW_STYLE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -780,23 +831,47 @@ fn run_win32_tray_worker(shared: std::sync::Arc<Win32TrayShared>) {
     let mut current_hicon: Option<windows::Win32::UI::WindowsAndMessaging::HICON> = None;
 
     loop {
+        if wake_event != 0 {
+            let handles = [HANDLE(wake_event as *mut std::ffi::c_void)];
+            // SAFETY: `wake_event` stays valid until the owning handle joins this thread.
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    1000,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
+        } else {
+            // SAFETY: Waits on thread message queue when event creation failed.
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(
+                    None,
+                    1000,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
+        }
+
         let (should_shutdown, need_resync, active, tooltip, rgba, dim) = {
             let guard = match shared.state.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let (guard, _) = shared
-                .cond
-                .wait_timeout(guard, std::time::Duration::from_millis(15))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                guard.shutdown,
-                guard.config_generation != local_gen,
-                guard.active_registered,
-                guard.tooltip.clone(),
-                guard.icon_rgba.clone(),
-                guard.icon_dim,
-            )
+            let need_resync = guard.config_generation != local_gen;
+            if need_resync {
+                (
+                    guard.shutdown,
+                    true,
+                    guard.active_registered,
+                    guard.tooltip.clone(),
+                    guard.icon_rgba.clone(),
+                    guard.icon_dim,
+                )
+            } else {
+                (guard.shutdown, false, guard.active_registered, String::new(), Vec::new(), 0)
+            }
         };
 
         if should_shutdown {

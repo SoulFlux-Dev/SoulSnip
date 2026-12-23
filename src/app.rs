@@ -88,6 +88,8 @@ pub struct SoulSnipApp {
     pub last_close_remember_checkbox_rect: Option<Rect>,
     /// Ephemeral failure to save the application microphone preference.
     pub microphone_config_save_error: Option<String>,
+    /// Tracks whether editor focus currently owns hotkey suspension (edge-triggered).
+    editor_suspended_hotkeys: bool,
 }
 
 impl Default for SoulSnipApp {
@@ -167,6 +169,7 @@ impl SoulSnipApp {
             last_close_cancel_button_rect: None,
             last_close_remember_checkbox_rect: None,
             microphone_config_save_error: None,
+            editor_suspended_hotkeys: false,
             settings: None,
             settings_notice: None,
         }
@@ -285,6 +288,7 @@ impl SoulSnipApp {
         self.about_dialog_open = false;
         self.chrome.topbar.about_dialog_open = false;
         self.settings = Some(crate::settings::SettingsDialog::new(&self.config));
+        self.editor_suspended_hotkeys = false;
         self.hotkey_daemon.set_modal_suspension(true);
     }
 
@@ -295,6 +299,7 @@ impl SoulSnipApp {
                 m.surrender_focus(id);
             }
         });
+        self.editor_suspended_hotkeys = false;
         self.hotkey_daemon.set_modal_suspension(false);
         self.sync_tray_runtime_config();
     }
@@ -543,16 +548,25 @@ impl SoulSnipApp {
 
     /// Propagates the application microphone preference and protects active recordings.
     fn sync_audio_input_preference(&mut self) {
-        let inventory = self.tabs.active_session().voice_memo.input_devices().clone();
         let any_recording = self.tabs.sessions.iter().any(|session| {
             matches!(session.voice_memo.status_recording, RecordingStatus::Recording { .. })
         });
+        let preferred = self.config.preferred_audio_input_id.as_deref();
+        let active_idx = self.tabs.active_tab_index.min(self.tabs.sessions.len().saturating_sub(1));
+        let needs_sync = {
+            let inventory = self.tabs.sessions[active_idx].voice_memo.input_devices();
+            self.tabs
+                .sessions
+                .iter()
+                .any(|session| session.voice_memo.needs_input_sync(inventory, preferred, any_recording))
+        };
+        if !needs_sync {
+            return;
+        }
+        let inventory = self.tabs.sessions[active_idx].voice_memo.input_devices().clone();
         for session in &mut self.tabs.sessions {
             session.voice_memo.sync_input_devices(&inventory);
-            session.voice_memo.sync_input_preference(
-                self.config.preferred_audio_input_id.as_deref(),
-                any_recording,
-            );
+            session.voice_memo.sync_input_preference(preferred, any_recording);
         }
     }
 
@@ -851,8 +865,15 @@ impl SoulSnipApp {
         if workspace.active().is_none() || session.canvas.drag_mode.is_some() {
             return;
         }
+        let composite_rev = if self.config.composite_export {
+            session.canvas.history.change_revision()
+        } else {
+            0
+        };
+        let active_binding = workspace.active().map(|doc| (doc.id, doc.image_revision));
         let checkpoint = (
-            session.canvas.history.change_revision(),
+            session.canvas.history.raster_revision(),
+            composite_rev,
             session.canvas.history.redo_count(),
             self.config.composite_export,
             self.config.image_optimization,
@@ -860,7 +881,7 @@ impl SoulSnipApp {
                 session.canvas.viewport.image_size.x as usize,
                 session.canvas.viewport.image_size.y as usize,
             ],
-            workspace.generation,
+            active_binding,
         );
         if session.review_margin.review_image_checkpoint != Some(checkpoint) {
             session.review_margin.review_image_update_required =
@@ -1706,7 +1727,6 @@ impl SoulSnipApp {
 
     /// Renders the application UI inside any `egui::Ui` (used by both `eframe::App::ui` and headless tests).
     pub fn render_ui(&mut self, ui: &mut Ui) {
-        self.sync_audio_input_preference();
         if !self.theme_initialized {
             apply_soulsnip_theme(ui.ctx());
             self.theme_initialized = true;

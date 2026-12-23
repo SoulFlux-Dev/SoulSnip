@@ -543,7 +543,7 @@ pub struct ReviewMarginState {
     pub review_document_actions: Vec<crate::review_documents::ReviewDocumentAction>,
     pub review_image_update_required: bool,
     pub review_image_checkpoint:
-        Option<(u64, usize, bool, ImageOptimizationPreset, [usize; 2], u64)>,
+        Option<(u64, u64, usize, bool, ImageOptimizationPreset, [usize; 2], Option<(u32, u32)>)>,
     pub width: f32,
     pub export_base_name: String,
     pub name_editor_active: bool,

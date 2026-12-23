@@ -109,9 +109,9 @@ pub fn encode_png_chunks(chunks: &[PngChunk]) -> Vec<u8> {
     out
 }
 
-/// Compresses `input` using zlib (RFC 1950) at best compression level.
+/// Compresses `input` using zlib (RFC 1950) at fast compression level.
 pub fn compress_zlib(input: &[u8]) -> Result<Vec<u8>, SmartPngError> {
-    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::best());
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(input).map_err(|e| SmartPngError::InvalidZlibStream(e.to_string()))?;
     encoder.finish().map_err(|e| SmartPngError::InvalidZlibStream(e.to_string()))
 }
@@ -464,6 +464,7 @@ pub fn encode_color_image_to_png(image: &ColorImage) -> Result<Vec<u8>, SmartPng
         let mut encoder = png::Encoder::new(&mut png_bytes, width, height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
         let mut writer =
             encoder.write_header().map_err(|e| SmartPngError::PngCodecError(e.to_string()))?;
         writer

@@ -973,6 +973,34 @@ impl AnnotationScene {
     }
 }
 
+/// Per-surface cache of computed pixelated redaction mosaic cells (cleared on raster edits).
+#[derive(Default)]
+pub(crate) struct RedactionMosaicCache {
+    pub(crate) entries: std::cell::RefCell<
+        std::collections::HashMap<(AnnotationId, [u32; 4], u32, usize, usize), Vec<RedactionMosaicCell>>,
+    >,
+}
+
+impl Clone for RedactionMosaicCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for RedactionMosaicCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RedactionMosaicCache")
+            .field("len", &self.entries.borrow().len())
+            .finish()
+    }
+}
+
+impl RedactionMosaicCache {
+    pub(crate) fn clear(&self) {
+        self.entries.borrow_mut().clear();
+    }
+}
+
 /// Single raster authority owning the composited canvas bitmap, base capture bitmap and offset,
 /// cached GPU texture handle, movable pasted image layers, and non-destructive redaction baking.
 #[derive(Clone)]
@@ -983,6 +1011,7 @@ pub struct CanvasRasterSurface {
     pub texture_handle: Option<TextureHandle>,
     pub pasted_layers: Vec<PastedImageLayer>,
     pub selected_pasted_layer_id: Option<AnnotationId>,
+    pub(crate) mosaic_cache: RedactionMosaicCache,
 }
 
 impl std::fmt::Debug for CanvasRasterSurface {
@@ -1159,6 +1188,7 @@ impl CanvasState {
             DEFAULT_SKETCHPAD_HEIGHT,
             DEFAULT_SKETCHPAD_BG_COLOR,
         );
+        self.history.bump_raster_revision();
         self.scene.clear();
         self.overview_notes.clear();
         self.document_name = DEFAULT_SKETCHPAD_DOCUMENT_NAME.to_owned();
@@ -1933,6 +1963,7 @@ impl CanvasState {
         self.raster.base_image_offset = Pos2::ZERO;
         self.raster.image_data = image;
         self.raster.texture_handle = None;
+        self.raster.mosaic_cache.clear();
         self.scene.selected_id = None;
         self.scene.selected_ids.clear();
         self.active_callout_editor_id = None;
@@ -3369,7 +3400,9 @@ impl CanvasState {
         imported.review_workspace = None;
         imported.raster.image_data = doc.image.clone();
         imported.raster.texture_handle = None;
+        imported.raster.mosaic_cache.clear();
         doc.metadata.apply_to_canvas(&mut imported)?;
+        imported.history.bump_raster_revision();
         imported.last_saved_smart_png = Some(raw_png.to_vec());
         *self = imported;
         Ok(doc)
@@ -3404,6 +3437,7 @@ impl CanvasState {
         self.raster.base_image_offset = Pos2::ZERO;
         self.raster.image_data = image;
         self.raster.texture_handle = None;
+        self.raster.mosaic_cache.clear();
         self.scene.clear();
         self.overview_notes.clear();
         self.document_name = DEFAULT_CAPTURE_DOCUMENT_NAME.to_owned();

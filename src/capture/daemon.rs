@@ -76,6 +76,9 @@ struct Win32HotkeyPumpInner {
 struct Win32HotkeyPumpHandle {
     shared: std::sync::Arc<Win32HotkeyPumpShared>,
     worker: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    repaint_attached: std::sync::atomic::AtomicBool,
+    #[cfg(all(target_os = "windows", not(test)))]
+    wake_event: isize,
 }
 
 impl fmt::Debug for Win32HotkeyPumpHandle {
@@ -85,6 +88,19 @@ impl fmt::Debug for Win32HotkeyPumpHandle {
 }
 
 impl Win32HotkeyPumpHandle {
+    fn signal_worker(&self) {
+        #[cfg(all(target_os = "windows", not(test)))]
+        if self.wake_event != 0 {
+            // SAFETY: `wake_event` is an owned Win32 event handle alive until `Drop` joins the worker.
+            unsafe {
+                let _ = windows::Win32::System::Threading::SetEvent(
+                    windows::Win32::Foundation::HANDLE(self.wake_event as *mut std::ffi::c_void),
+                );
+            }
+        }
+        self.shared.cond.notify_all();
+    }
+
     fn new() -> std::sync::Arc<Self> {
         let shared = std::sync::Arc::new(Win32HotkeyPumpShared {
             state: std::sync::Mutex::new(Win32HotkeyPumpInner {
@@ -100,7 +116,28 @@ impl Win32HotkeyPumpHandle {
             cond: std::sync::Condvar::new(),
         });
 
-        let handle = std::sync::Arc::new(Self { shared, worker: std::sync::Mutex::new(None) });
+        #[cfg(all(target_os = "windows", not(test)))]
+        let wake_event = {
+            // SAFETY: Creates an unnamed auto-reset event handle owned by this pump handle.
+            unsafe {
+                windows::Win32::System::Threading::CreateEventW(
+                    None,
+                    false,
+                    false,
+                    windows::core::PCWSTR::null(),
+                )
+                .map(|h| h.0 as isize)
+                .unwrap_or(0)
+            }
+        };
+
+        let handle = std::sync::Arc::new(Self {
+            shared,
+            worker: std::sync::Mutex::new(None),
+            repaint_attached: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(all(target_os = "windows", not(test)))]
+            wake_event,
+        });
 
         #[cfg(all(target_os = "windows", not(test)))]
         handle.ensure_worker_thread_started();
@@ -122,9 +159,10 @@ impl Win32HotkeyPumpHandle {
             return;
         }
         let shared = std::sync::Arc::clone(&self.shared);
+        let wake_event = self.wake_event;
         if let Ok(join_handle) = std::thread::Builder::new()
             .name("soulsnip-win32-hotkey-pump".to_owned())
-            .spawn(move || run_win32_hotkey_pump_worker(shared))
+            .spawn(move || run_win32_hotkey_pump_worker(shared, wake_event))
         {
             *guard = Some(join_handle);
         }
@@ -179,16 +217,20 @@ impl Win32HotkeyPumpHandle {
             inner.applied_generation = inner.config_generation;
         }
 
-        self.shared.cond.notify_all();
+        self.signal_worker();
     }
 
     fn set_repaint_ctx(&self, ctx: egui::Context) {
+        if self.repaint_attached.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         if let Ok(mut inner) = self.shared.state.lock() {
             inner.repaint_ctx = Some(ctx);
+            self.repaint_attached.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         #[cfg(all(target_os = "windows", not(test)))]
         self.ensure_worker_thread_started();
-        self.shared.cond.notify_all();
+        self.signal_worker();
     }
 
     fn request_repaint_if_attached(&self) {
@@ -240,11 +282,20 @@ impl Drop for Win32HotkeyPumpHandle {
                 }
             }
         }
-        self.shared.cond.notify_all();
+        self.signal_worker();
         if let Ok(mut guard) = self.worker.lock()
             && let Some(join_handle) = guard.take()
         {
             let _ = join_handle.join();
+        }
+        #[cfg(all(target_os = "windows", not(test)))]
+        if self.wake_event != 0 {
+            // SAFETY: Worker has been joined; close the owned event handle once.
+            unsafe {
+                let _ = windows::Win32::Foundation::CloseHandle(
+                    windows::Win32::Foundation::HANDLE(self.wake_event as *mut std::ffi::c_void),
+                );
+            }
         }
     }
 }
@@ -632,14 +683,35 @@ impl Win32StudioWindowController {
         if crate::native_test_io_disabled() {
             return None;
         }
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use windows::Win32::System::Threading::GetCurrentProcessId;
-        use windows::Win32::UI::WindowsAndMessaging::{FindWindowExW, GetWindowThreadProcessId};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            FindWindowExW, GetWindowThreadProcessId, IsWindow,
+        };
         use windows::core::PCWSTR;
+
+        static CACHED_STUDIO_HWND: AtomicUsize = AtomicUsize::new(0);
+
+        // SAFETY: `GetCurrentProcessId` is a stateless Win32 query.
+        let current_pid = unsafe { GetCurrentProcessId() };
+        let cached = CACHED_STUDIO_HWND.load(Ordering::Relaxed);
+        if cached != 0 {
+            let hwnd = HWND(cached as *mut std::ffi::c_void);
+            // SAFETY: Validates that the cached HWND still exists and belongs to this process.
+            unsafe {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let mut pid = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    if pid == current_pid {
+                        return Some(hwnd);
+                    }
+                }
+            }
+            CACHED_STUDIO_HWND.store(0, Ordering::Relaxed);
+        }
 
         let wide_title: Vec<u16> =
             crate::installer::APP_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `GetCurrentProcessId` is a stateless Win32 query.
-        let current_pid = unsafe { GetCurrentProcessId() };
         let mut child_after: Option<HWND> = None;
         // SAFETY: `wide_title` is NUL-terminated UTF-16 and valid across `FindWindowExW` calls.
         unsafe {
@@ -652,6 +724,7 @@ impl Win32StudioWindowController {
                 let mut pid = 0u32;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 if pid == current_pid {
+                    CACHED_STUDIO_HWND.store(hwnd.0 as usize, Ordering::Relaxed);
                     return Some(hwnd);
                 }
                 child_after = Some(hwnd);
@@ -1301,11 +1374,17 @@ impl Win32StudioWindowController {
 }
 
 #[cfg(all(target_os = "windows", not(test)))]
-fn run_win32_hotkey_pump_worker(shared: std::sync::Arc<Win32HotkeyPumpShared>) {
+fn run_win32_hotkey_pump_worker(
+    shared: std::sync::Arc<Win32HotkeyPumpShared>,
+    wake_event: isize,
+) {
+    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
-    use windows::Win32::UI::WindowsAndMessaging::PM_NOREMOVE;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE, QS_ALLINPUT,
+    };
     // Ensure the worker thread has an active Win32 message queue before calling `RegisterHotKey`.
     // SAFETY: `init_msg` is stack-allocated and `PeekMessageW` initializes the thread message queue.
     unsafe {
@@ -1319,21 +1398,39 @@ fn run_win32_hotkey_pump_worker(shared: std::sync::Arc<Win32HotkeyPumpShared>) {
     let mut local_gen: u64 = 0;
 
     loop {
+        let has_unclaimed = local_bindings.iter().any(|(_, claimed)| !*claimed);
+        let wait_ms = if has_unclaimed { 25 } else { 250 };
+        if wake_event != 0 {
+            let handles = [HANDLE(wake_event as *mut std::ffi::c_void)];
+            // SAFETY: `wake_event` stays valid until the owning handle joins this thread.
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(
+                    Some(&handles),
+                    wait_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
+        } else {
+            // SAFETY: Waits on thread message queue when event creation failed.
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(
+                    None,
+                    wait_ms,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
+        }
+
         let (should_shutdown, need_resync, desired, active) = {
             let guard = match shared.state.lock() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            let (guard, _) = shared
-                .cond
-                .wait_timeout(guard, std::time::Duration::from_millis(5))
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (
-                guard.shutdown,
-                guard.config_generation != local_gen,
-                guard.desired_bindings.clone(),
-                guard.active_registered,
-            )
+            let need_resync = guard.config_generation != local_gen;
+            let desired = if need_resync { guard.desired_bindings.clone() } else { Vec::new() };
+            (guard.shutdown, need_resync, desired, guard.active_registered)
         };
 
         if should_shutdown {
@@ -1410,30 +1507,32 @@ fn run_win32_hotkey_pump_worker(shared: std::sync::Arc<Win32HotkeyPumpShared>) {
 
         // 2. Rising-edge `GetAsyncKeyState` fallback for any binding that another process already claimed
         // (e.g. Windows Snipping Tool holding `VK_SNAPSHOT` / `PrintScreen`).
-        // SAFETY: `GetAsyncKeyState` is a stateless Win32 input query.
-        unsafe {
-            let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-            let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-            let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
-                || ((GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0);
+        if local_bindings.iter().any(|(_, os_claimed)| !*os_claimed) {
+            // SAFETY: `GetAsyncKeyState` is a stateless Win32 input query.
+            unsafe {
+                let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+                let win_down = ((GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000) != 0)
+                    || ((GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000) != 0);
 
-            for (idx, (binding, os_claimed)) in local_bindings.iter().enumerate() {
-                if *os_claimed {
-                    continue;
-                }
-                let key_down = (GetAsyncKeyState(binding.win32_vk as i32) as u16 & 0x8000) != 0;
-                let exact_mods = ctrl_down == binding.chord.ctrl
-                    && alt_down == binding.chord.alt
-                    && shift_down == binding.chord.shift
-                    && win_down == binding.chord.win;
-                let is_chord_down = key_down && exact_mods;
-                let was_down = prev_async_down.get(idx).copied().unwrap_or(false);
-                if let Some(slot) = prev_async_down.get_mut(idx) {
-                    *slot = is_chord_down;
-                }
-                if is_chord_down && !was_down {
-                    triggered_now.push(binding.chord.clone());
+                for (idx, (binding, os_claimed)) in local_bindings.iter().enumerate() {
+                    if *os_claimed {
+                        continue;
+                    }
+                    let key_down = (GetAsyncKeyState(binding.win32_vk as i32) as u16 & 0x8000) != 0;
+                    let exact_mods = ctrl_down == binding.chord.ctrl
+                        && alt_down == binding.chord.alt
+                        && shift_down == binding.chord.shift
+                        && win_down == binding.chord.win;
+                    let is_chord_down = key_down && exact_mods;
+                    let was_down = prev_async_down.get(idx).copied().unwrap_or(false);
+                    if let Some(slot) = prev_async_down.get_mut(idx) {
+                        *slot = is_chord_down;
+                    }
+                    if is_chord_down && !was_down {
+                        triggered_now.push(binding.chord.clone());
+                    }
                 }
             }
         }

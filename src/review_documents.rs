@@ -9,6 +9,8 @@ use crate::config::{ImageOptimizationPreset, QuickClipMode, SoulSnipConfig};
 use crate::smart_png::{self, JsonValue, SmartPngError, SmartPngMetadata};
 
 mod comment_metadata;
+mod digest;
+pub(crate) use digest::{FileDigest, PixelDigest};
 mod workspace_lock;
 mod workspace_name;
 use workspace_lock::WorkspaceLock;
@@ -17,6 +19,7 @@ pub use deletion::PendingWorkspaceDeletion;
 
 const CATALOG: &str = "catalog.json";
 const PREVIOUS: &str = "catalog.previous.json";
+const CATALOG_VERSION: u32 = 2;
 const MAX_RECORDS: usize = 128;
 const MAX_CATALOG_BYTES: usize = smart_png::MAX_TOTAL_TEXT_MEMORY;
 
@@ -31,8 +34,8 @@ fn quote(text: &str) -> String {
     smart_png::push_json_escaped_str(&mut out, text);
     out
 }
-fn blob(bytes: &Option<Vec<u8>>) -> String {
-    bytes.as_ref().map(|b| quote(&smart_png::encode_base64(b))).unwrap_or_else(|| "null".into())
+fn digest_json(digest: &Option<FileDigest>) -> String {
+    digest.as_ref().map(|d| quote(&d.to_compact_string())).unwrap_or_else(|| "null".into())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,10 +50,10 @@ pub enum ReviewDocumentAction {
     RecoverPrevious,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Artifact {
-    expected: Option<Vec<u8>>,
-    pending: Option<Vec<u8>>,
+    expected: Option<FileDigest>,
+    pending: Option<FileDigest>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -85,8 +88,9 @@ impl ReviewDocument {
 struct ImageRevision {
     namespace: String,
     id: u32,
-    source: Vec<u8>,
-    output: Vec<u8>,
+    source: FileDigest,
+    output: FileDigest,
+    source_pixels: PixelDigest,
     dimensions: [usize; 2],
     source_dimensions: [usize; 2],
     scale: [f32; 2],
@@ -133,6 +137,41 @@ fn validate_revision_dimensions(
 ) -> Result<(), SmartPngError> {
     smart_png::validate_image_dimensions(source[0], source[1])?;
     smart_png::validate_image_dimensions(output[0], output[1]).map(|_| ())
+}
+
+pub(crate) fn is_canvas_aligned(canvas: &CanvasState) -> bool {
+    let union_rect = canvas.raster.compute_auto_canvas_union_rect();
+    if union_rect.min.to_vec2().length_sq() > 1e-6
+        || (union_rect.size() - canvas.viewport.image_size).length_sq() > 1e-6
+    {
+        return false;
+    }
+    let doc_w = canvas.viewport.image_size.x.round().max(1.0) as usize;
+    let doc_h = canvas.viewport.image_size.y.round().max(1.0) as usize;
+    let logical_base = canvas.raster.base_image_logical_size();
+    let base_w = logical_base.x as usize;
+    let base_h = logical_base.y as usize;
+    canvas.raster.image_data.size == [doc_w, doc_h]
+        && canvas.raster.base_image_data.size == [base_w, base_h]
+}
+
+pub(crate) fn source_pixel_digest(canvas: &CanvasState) -> PixelDigest {
+    let doc_w = canvas.viewport.image_size.x.round().max(1.0) as usize;
+    let doc_h = canvas.viewport.image_size.y.round().max(1.0) as usize;
+    let has_redactions = canvas
+        .scene
+        .annotations
+        .iter()
+        .any(|a| matches!(a.kind, crate::canvas::AnnotationKind::Redaction { .. }));
+    if canvas.raster.pasted_layers.is_empty()
+        && canvas.raster.base_image_offset == egui::Pos2::ZERO
+        && canvas.raster.image_data.size == [doc_w, doc_h]
+        && !has_redactions
+    {
+        PixelDigest::from_color_image(&canvas.raster.image_data)
+    } else {
+        PixelDigest::from_color_image(&canvas.bake_redacted_image())
+    }
 }
 
 fn aligned(canvas: &CanvasState) -> CanvasState {
@@ -235,14 +274,31 @@ impl ReviewWorkspace {
         )?;
         Ok(())
     }
+    pub fn active_smart_png_path(&self) -> Result<PathBuf, SmartPngError> {
+        let doc = self
+            .active()
+            .ok_or_else(|| error("No document selected. Use + to create a review."))?;
+        let expected =
+            doc.smart_png.expected.as_ref().ok_or_else(|| error("Review export is pending"))?;
+        let path = self.owned(&doc.smart_png_name())?;
+        verify_file_digest(&path, Some(expected), None)?;
+        Ok(path)
+    }
     pub fn active_smart_png(&self) -> Result<(PathBuf, Vec<u8>), SmartPngError> {
         let doc = self
             .active()
             .ok_or_else(|| error("No document selected. Use + to create a review."))?;
-        let bytes =
-            doc.smart_png.expected.clone().ok_or_else(|| error("Review export is pending"))?;
+        let expected =
+            doc.smart_png.expected.as_ref().ok_or_else(|| error("Review export is pending"))?;
         let path = self.owned(&doc.smart_png_name())?;
-        verify_file(&path, Some(&bytes), None)?;
+        reject_redirect(&path)?;
+        let bytes = fs::read(&path).map_err(io)?;
+        if &FileDigest::from_bytes(&bytes) != expected {
+            return Err(error(format!(
+                "Conflict: {} changed outside Soul Snip. Preserve the external file before retrying.",
+                path.display()
+            )));
+        }
         Ok((path, bytes))
     }
     pub fn prompt_identity(
@@ -254,8 +310,7 @@ impl ReviewWorkspace {
             .filter(|d| d.reference_name.is_some())
             .ok_or_else(|| error("Copy this review document first, then copy its prompt."))?;
         let image = self.image(doc.image_revision)?;
-        let live = aligned(canvas);
-        if smart_png::encode_color_image_to_png(&live.bake_redacted_image())? != image.source {
+        if source_pixel_digest(canvas) != image.source_pixels {
             return Err(error(
                 "Image changed. Use Update image for this document, then Copy before copying its prompt.",
             ));
@@ -263,7 +318,7 @@ impl ReviewWorkspace {
         Ok(smart_png::ReviewExportIdentity {
             image_path: PathBuf::from(doc.reference_name.as_ref().unwrap()),
             dimensions: doc.reference_dimensions,
-            source_png: image.source.clone(),
+            source_pixels: image.source_pixels,
             coordinate_scale: doc.reference_scale,
         })
     }
@@ -346,10 +401,26 @@ impl ReviewWorkspace {
         config: &SoulSnipConfig,
         document: u32,
     ) -> Result<u32, SmartPngError> {
+        let source_pixels = source_pixel_digest(canvas);
+        let composite = config.composite_export;
+        let owner = composite.then_some(document);
+        let presentation = if composite {
+            Some(metadata(canvas, "composite.png")?.to_json_string())
+        } else {
+            None
+        };
+        if let Some(found) = self.images.iter().find(|r| {
+            r.source_pixels == source_pixels
+                && r.owner == owner
+                && r.presentation == presentation
+                && r.composite == composite
+                && r.optimization == config.image_optimization
+        }) {
+            return Ok(found.id);
+        }
         let source_image = canvas.bake_redacted_image();
         smart_png::validate_image_dimensions(source_image.size[0], source_image.size[1])?;
-        let source = smart_png::encode_color_image_to_png(&source_image)?;
-        let composite = config.composite_export;
+        let source_bytes = smart_png::encode_color_image_to_png(&source_image)?;
         let composed = crate::review_margin::render_composite_export_image(
             &source_image,
             &canvas.review_annotations(),
@@ -359,23 +430,7 @@ impl ReviewWorkspace {
         let output_image =
             crate::review_margin::optimize_image_for_export(&composed, config.image_optimization);
         validate_revision_dimensions(source_image.size, output_image.size)?;
-        let output = smart_png::encode_color_image_to_png(&output_image)?;
-        let owner = composite.then_some(document);
-        let presentation = if composite {
-            Some(metadata(canvas, "composite.png")?.to_json_string())
-        } else {
-            None
-        };
-        if let Some(found) = self.images.iter().find(|r| {
-            r.source == source
-                && r.output == output
-                && r.owner == owner
-                && r.presentation == presentation
-                && r.composite == composite
-                && r.optimization == config.image_optimization
-        }) {
-            return Ok(found.id);
-        }
+        let output_bytes = smart_png::encode_color_image_to_png(&output_image)?;
         if self.images.len() >= MAX_RECORDS {
             return Err(error("Review workspace image revision limit reached"));
         }
@@ -397,11 +452,14 @@ impl ReviewWorkspace {
             .unwrap_or(0)
             .checked_add(1)
             .ok_or_else(|| error("Image ID overflow"))?;
+        let source_digest = FileDigest::from_bytes(&source_bytes);
+        let output_digest = FileDigest::from_bytes(&output_bytes);
         let image = ImageRevision {
             namespace: self.id.clone(),
             id,
-            source,
-            output,
+            source: source_digest,
+            output: output_digest,
+            source_pixels,
             dimensions: output_image.size,
             source_dimensions: source_image.size,
             scale: [
@@ -413,8 +471,8 @@ impl ReviewWorkspace {
             owner,
             presentation,
         };
-        immutable(&self.owned(&image.source_name())?, &image.source)?;
-        immutable(&self.owned(&image.output_name())?, &image.output)?;
+        immutable_digest(&self.owned(&image.source_name())?, &source_bytes, &image.source)?;
+        immutable_digest(&self.owned(&image.output_name())?, &output_bytes, &image.output)?;
         self.images.push(image);
         Ok(id)
     }
@@ -426,33 +484,24 @@ impl ReviewWorkspace {
     ) -> Result<bool, SmartPngError> {
         let doc = self.active().ok_or_else(|| error("No review document selected"))?;
         let image = self.image(doc.image_revision)?;
-        Ok(image.source == smart_png::encode_color_image_to_png(&canvas.bake_redacted_image())?
-            && image.composite == config.composite_export
-            && image.optimization == config.image_optimization)
+        Ok(image.composite == config.composite_export
+            && image.optimization == config.image_optimization
+            && image.source_pixels == source_pixel_digest(canvas))
     }
 
     pub fn image_update_needed(&self, canvas: &CanvasState, config: &SoulSnipConfig) -> bool {
         let result = (|| {
-            let live = aligned(canvas);
-            if !self.source_matches(&live, config)? {
+            if !self.source_matches(canvas, config)? {
                 return Ok::<_, SmartPngError>(true);
             }
             let image = self.image(self.active().unwrap().image_revision)?;
             if image.composite
                 && image.presentation.as_ref()
-                    != Some(&metadata(&live, "composite.png")?.to_json_string())
+                    != Some(&metadata(canvas, "composite.png")?.to_json_string())
             {
                 return Ok(true);
             }
-            let composed = crate::review_margin::render_composite_export_image(
-                &live.bake_redacted_image(),
-                &live.review_annotations(),
-                &live.overview_notes,
-                image.composite,
-            );
-            let output =
-                crate::review_margin::optimize_image_for_export(&composed, image.optimization);
-            Ok(image.output != smart_png::encode_color_image_to_png(&output)?)
+            Ok(false)
         })();
         result.unwrap_or(true)
     }
@@ -492,10 +541,18 @@ impl ReviewWorkspace {
         } else {
             self.images.last().ok_or_else(|| error("Workspace has no image"))?
         };
-        verify_file(&self.owned(&image.source_name())?, Some(&image.source), None)?;
-        verify_file(&self.owned(&image.output_name())?, Some(&image.output), None)?;
+        let source_path = self.owned(&image.source_name())?;
+        reject_redirect(&source_path)?;
+        let source_bytes = fs::read(&source_path).map_err(io)?;
+        if FileDigest::from_bytes(&source_bytes) != image.source {
+            return Err(error(format!(
+                "Conflict: {} changed outside Soul Snip. Preserve the external file before retrying.",
+                source_path.display()
+            )));
+        }
+        verify_file_digest(&self.owned(&image.output_name())?, Some(&image.output), None)?;
         let mut canvas =
-            CanvasState::from_color_image(smart_png::decode_color_image_from_png(&image.source)?);
+            CanvasState::from_color_image(smart_png::decode_color_image_from_png(&source_bytes)?);
         if let Some(doc) = doc {
             doc.metadata.apply_to_canvas(&mut canvas)?;
             canvas.document_name = self.image_name().unwrap_or_else(|| doc.smart_png_name());
@@ -556,25 +613,17 @@ impl ReviewWorkspace {
 
     fn to_json(&self) -> Result<String, SmartPngError> {
         self.validate_selection(self.selected)?;
-        for document in &self.documents {
-            validate_metadata(&document.metadata)?;
-        }
-        for image in &self.images {
-            if let Some(presentation) = &image.presentation {
-                let parsed = SmartPngMetadata::from_json_str(presentation)?;
-                validate_metadata(&parsed)?;
-            }
-        }
         let documents = self.documents.iter().map(|d| format!(
             "{{\"id\":{},\"title\":{},\"image\":{},\"revision\":{},\"deleted\":{},\"exported\":{},\"last_smart\":{},\"require_image_copy\":{},\"reference\":{},\"rw\":{},\"rh\":{},\"rsx\":{},\"rsy\":{},\"md_name\":{},\"smart_name\":{},\"metadata\":{},\"md\":{},\"md_pending\":{},\"smart\":{},\"smart_pending\":{}}}",
-            d.id, quote(&d.title), d.image_revision, d.revision, d.tombstone, d.exported_revision.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), d.last_smart, d.require_image_copy, d.reference_name.as_ref().map(|v| quote(v)).unwrap_or_else(|| "null".into()), d.reference_dimensions[0], d.reference_dimensions[1], d.reference_scale[0], d.reference_scale[1], quote(&d.markdown_name()), quote(&d.smart_png_name()), quote(&d.metadata.to_json_string()), blob(&d.markdown.expected), blob(&d.markdown.pending), blob(&d.smart_png.expected), blob(&d.smart_png.pending)
+            d.id, quote(&d.title), d.image_revision, d.revision, d.tombstone, d.exported_revision.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), d.last_smart, d.require_image_copy, d.reference_name.as_ref().map(|v| quote(v)).unwrap_or_else(|| "null".into()), d.reference_dimensions[0], d.reference_dimensions[1], d.reference_scale[0], d.reference_scale[1], quote(&d.markdown_name()), quote(&d.smart_png_name()), quote(&d.metadata.to_json_string()), digest_json(&d.markdown.expected), digest_json(&d.markdown.pending), digest_json(&d.smart_png.expected), digest_json(&d.smart_png.pending)
         )).collect::<Vec<_>>().join(",");
         let images = self.images.iter().map(|r| format!(
-            "{{\"id\":{},\"source_name\":{},\"output_name\":{},\"source\":{},\"output\":{},\"width\":{},\"height\":{},\"sx\":{},\"sy\":{},\"composite\":{},\"optimization\":{},\"owner\":{},\"presentation\":{}}}",
-            r.id, quote(&r.source_name()), quote(&r.output_name()), quote(&smart_png::encode_base64(&r.source)), quote(&smart_png::encode_base64(&r.output)), r.dimensions[0], r.dimensions[1], r.scale[0], r.scale[1], r.composite, quote(r.optimization.as_ini_str()), r.owner.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), r.presentation.as_ref().map(|value| quote(value)).unwrap_or_else(|| "null".into())
+            "{{\"id\":{},\"source_name\":{},\"output_name\":{},\"source\":{},\"output\":{},\"source_pixels\":{},\"sw\":{},\"sh\":{},\"width\":{},\"height\":{},\"sx\":{},\"sy\":{},\"composite\":{},\"optimization\":{},\"owner\":{},\"presentation\":{}}}",
+            r.id, quote(&r.source_name()), quote(&r.output_name()), quote(&r.source.to_compact_string()), quote(&r.output.to_compact_string()), quote(&r.source_pixels.to_compact_string()), r.source_dimensions[0], r.source_dimensions[1], r.dimensions[0], r.dimensions[1], r.scale[0], r.scale[1], r.composite, quote(r.optimization.as_ini_str()), r.owner.map(|v| v.to_string()).unwrap_or_else(|| "null".into()), r.presentation.as_ref().map(|value| quote(value)).unwrap_or_else(|| "null".into())
         )).collect::<Vec<_>>().join(",");
         let text = format!(
-            "{{\"version\":1,\"workspace\":{},\"display_name\":{},\"generation\":{},\"selected\":{},\"documents\":[{}],\"images\":[{}]}}",
+            "{{\"version\":{},\"workspace\":{},\"display_name\":{},\"generation\":{},\"selected\":{},\"documents\":[{}],\"images\":[{}]}}",
+            CATALOG_VERSION,
             quote(&self.id),
             self.display_name.as_ref().map(|name| quote(name)).unwrap_or_else(|| "null".into()),
             self.generation,
@@ -648,6 +697,40 @@ fn verify_file(
         )));
     }
     Ok(actual)
+}
+
+fn verify_file_digest(
+    path: &Path,
+    expected: Option<&FileDigest>,
+    pending: Option<&FileDigest>,
+) -> Result<Option<FileDigest>, SmartPngError> {
+    let actual = FileDigest::from_path_optional(path)?;
+    if actual.as_ref() != expected && !(pending.is_some() && actual.as_ref() == pending) {
+        return Err(error(format!(
+            "Conflict: {} changed outside Soul Snip. Preserve the external file before retrying.",
+            path.display()
+        )));
+    }
+    Ok(actual)
+}
+
+fn immutable_digest(
+    path: &Path,
+    bytes: &[u8],
+    digest: &FileDigest,
+) -> Result<(), SmartPngError> {
+    reject_redirect(path)?;
+    if path.exists() {
+        verify_file_digest(path, Some(digest), None)?;
+        return Ok(());
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path).map_err(io)?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    if result.is_err() {
+        let _ = fs::remove_file(path);
+    }
+    result.map_err(io)
 }
 
 fn immutable(path: &Path, bytes: &[u8]) -> Result<(), SmartPngError> {
@@ -760,14 +843,14 @@ fn optional_id(
         integer(value, name).map(Some)
     }
 }
-fn bytes(
+fn digest_field(
     value: &BTreeMap<String, JsonValue>,
     name: &str,
-) -> Result<Option<Vec<u8>>, SmartPngError> {
+) -> Result<Option<FileDigest>, SmartPngError> {
     if matches!(field(value, name)?, JsonValue::Null) {
         Ok(None)
     } else {
-        smart_png::decode_base64(text(value, name)?).map(Some)
+        FileDigest::from_compact_str(text(value, name)?).map(Some)
     }
 }
 fn list<'a>(
@@ -789,7 +872,7 @@ fn parse_catalog(root: &Path, raw: &[u8]) -> Result<ReviewWorkspace, SmartPngErr
         MAX_CATALOG_BYTES,
     )?;
     let value = object(&parsed)?;
-    if integer(value, "version")? != 1 {
+    if integer(value, "version")? != CATALOG_VERSION {
         return Err(error("Unsupported review catalog version"));
     }
     let id = text(value, "workspace")?.to_owned();
@@ -818,13 +901,15 @@ fn parse_catalog(root: &Path, raw: &[u8]) -> Result<ReviewWorkspace, SmartPngErr
     let mut pixels = 0usize;
     for raw in list(value, "images")? {
         let r = object(raw)?;
-        let mut revision = ImageRevision {
+        let source_pixels = PixelDigest::from_compact_str(text(r, "source_pixels")?)?;
+        let revision = ImageRevision {
             namespace: workspace.id.clone(),
             id: integer(r, "id")?,
-            source: bytes(r, "source")?.ok_or_else(|| error("Missing source image"))?,
-            output: bytes(r, "output")?.ok_or_else(|| error("Missing output image"))?,
+            source: digest_field(r, "source")?.ok_or_else(|| error("Missing source digest"))?,
+            output: digest_field(r, "output")?.ok_or_else(|| error("Missing output digest"))?,
+            source_pixels,
             dimensions: [integer(r, "width")? as usize, integer(r, "height")? as usize],
-            source_dimensions: [0, 0],
+            source_dimensions: [integer(r, "sw")? as usize, integer(r, "sh")? as usize],
             scale: [number(r, "sx")? as f32, number(r, "sy")? as f32],
             composite: boolean(r, "composite")?,
             optimization: ImageOptimizationPreset::from_ini_str(text(r, "optimization")?)
@@ -840,41 +925,45 @@ fn parse_catalog(root: &Path, raw: &[u8]) -> Result<ReviewWorkspace, SmartPngErr
             || workspace.images.iter().any(|old| old.id == revision.id)
             || text(r, "source_name")? != revision.source_name()
             || text(r, "output_name")? != revision.output_name()
+            || revision.source_dimensions != [source_pixels.width, source_pixels.height]
             || !revision.scale.iter().all(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
         {
             return Err(error("Invalid image revision or path"));
         }
-        let source = smart_png::decode_color_image_from_png(&revision.source)?;
-        revision.source_dimensions = source.size;
+        validate_revision_dimensions(revision.source_dimensions, revision.dimensions)?;
         if revision.composite != revision.presentation.is_some() {
             return Err(error("Missing composite review identity"));
         }
         if let Some(presentation) = &revision.presentation {
             validate_metadata(&SmartPngMetadata::from_json_str(presentation)?)?;
         }
-        let output = smart_png::decode_color_image_from_png(&revision.output)?;
+        let source_px = revision.source_dimensions[0].checked_mul(revision.source_dimensions[1]);
+        let output_px = revision.dimensions[0].checked_mul(revision.dimensions[1]);
         pixels = pixels
-            .checked_add(source.pixels.len())
-            .and_then(|v| v.checked_add(output.pixels.len()))
+            .checked_add(source_px.ok_or_else(|| error("Image budget overflow"))?)
+            .and_then(|v| v.checked_add(output_px.ok_or_else(|| error("Image budget overflow")).ok()?))
             .ok_or_else(|| error("Image budget overflow"))?;
-        if pixels > smart_png::MAX_IMAGE_PIXELS * 4 || output.size != revision.dimensions {
+        if pixels > smart_png::MAX_IMAGE_PIXELS * 4 {
             return Err(error("Invalid workspace image dimensions or budget"));
         }
         let expected_size = if revision.composite {
             [
-                source.size[0] + crate::review_margin::COMPOSITE_MARGIN_EXPORT_WIDTH_PX,
-                source.size[1].max(120),
+                revision.source_dimensions[0]
+                    + crate::review_margin::COMPOSITE_MARGIN_EXPORT_WIDTH_PX,
+                revision.source_dimensions[1].max(120),
             ]
         } else {
-            source.size
+            revision.source_dimensions
         };
-        if (revision.scale[0] - output.size[0] as f32 / expected_size[0] as f32).abs() > 0.00001
-            || (revision.scale[1] - output.size[1] as f32 / expected_size[1] as f32).abs() > 0.00001
+        if (revision.scale[0] - revision.dimensions[0] as f32 / expected_size[0] as f32).abs()
+            > 0.00001
+            || (revision.scale[1] - revision.dimensions[1] as f32 / expected_size[1] as f32).abs()
+                > 0.00001
         {
             return Err(error("Invalid image coordinate frame"));
         }
-        verify_file(&workspace.owned(&revision.source_name())?, Some(&revision.source), None)?;
-        verify_file(&workspace.owned(&revision.output_name())?, Some(&revision.output), None)?;
+        verify_file_digest(&workspace.owned(&revision.source_name())?, Some(&revision.source), None)?;
+        verify_file_digest(&workspace.owned(&revision.output_name())?, Some(&revision.output), None)?;
         workspace.images.push(revision);
     }
     for raw in list(value, "documents")? {
@@ -899,10 +988,13 @@ fn parse_catalog(root: &Path, raw: &[u8]) -> Result<ReviewWorkspace, SmartPngErr
             },
             reference_dimensions: [integer(d, "rw")? as usize, integer(d, "rh")? as usize],
             reference_scale: [number(d, "rsx")? as f32, number(d, "rsy")? as f32],
-            markdown: Artifact { expected: bytes(d, "md")?, pending: bytes(d, "md_pending")? },
+            markdown: Artifact {
+                expected: digest_field(d, "md")?,
+                pending: digest_field(d, "md_pending")?,
+            },
             smart_png: Artifact {
-                expected: bytes(d, "smart")?,
-                pending: bytes(d, "smart_pending")?,
+                expected: digest_field(d, "smart")?,
+                pending: digest_field(d, "smart_pending")?,
             },
         };
         let image = workspace.image(doc.image_revision)?;
@@ -956,7 +1048,7 @@ fn reject_unsupported_main(raw: Option<&[u8]>) -> Result<(), SmartPngError> {
         && let Ok(text) = std::str::from_utf8(raw)
         && let Ok(parsed) = smart_png::parse_json_value_with_limit(text, MAX_CATALOG_BYTES)
         && let Ok(value) = object(&parsed)
-        && integer(value, "version").is_ok_and(|version| version != 1)
+        && integer(value, "version").is_ok_and(|version| version != CATALOG_VERSION)
     {
         return Err(error("Unsupported review catalog version; recovery cannot downgrade it"));
     }
@@ -1037,10 +1129,10 @@ pub fn open_managed(path: &Path) -> Result<Option<CanvasState>, SmartPngError> {
         .find(|d| !d.tombstone && (d.markdown_name() == name || d.smart_png_name() == name))
     {
         let artifact = if doc.markdown_name() == name { &doc.markdown } else { &doc.smart_png };
-        verify_file(
+        verify_file_digest(
             &workspace.owned(name)?,
-            artifact.expected.as_deref(),
-            artifact.pending.as_deref(),
+            artifact.expected.as_ref(),
+            artifact.pending.as_ref(),
         )?;
         workspace.selected = Some(doc.id);
     } else if let Some(image) =
@@ -1174,20 +1266,21 @@ pub fn transition(
                 .ok_or_else(|| error("Review document does not exist"))?;
             if workspace.documents[index].tombstone {
                 let doc = &workspace.documents[index];
-                let md = read_optional(&workspace.owned(&doc.markdown_name())?)?;
-                let smart = read_optional(&workspace.owned(&doc.smart_png_name())?)?;
+                let md = FileDigest::from_path_optional(&workspace.owned(&doc.markdown_name())?)?;
+                let smart =
+                    FileDigest::from_path_optional(&workspace.owned(&doc.smart_png_name())?)?;
                 if md.is_some() {
-                    verify_file(
+                    verify_file_digest(
                         &workspace.owned(&doc.markdown_name())?,
-                        doc.markdown.expected.as_deref(),
-                        doc.markdown.pending.as_deref(),
+                        doc.markdown.expected.as_ref(),
+                        doc.markdown.pending.as_ref(),
                     )?;
                 }
                 if smart.is_some() {
-                    verify_file(
+                    verify_file_digest(
                         &workspace.owned(&doc.smart_png_name())?,
-                        doc.smart_png.expected.as_deref(),
-                        doc.smart_png.pending.as_deref(),
+                        doc.smart_png.expected.as_ref(),
+                        doc.smart_png.pending.as_ref(),
                     )?;
                 }
                 workspace.documents[index].markdown = Artifact { expected: md, pending: None };
@@ -1208,15 +1301,15 @@ pub fn transition(
                 .position(|d| d.id == id && !d.tombstone)
                 .ok_or_else(|| error("Review document does not exist"))?;
             let doc = &workspace.documents[index];
-            verify_file(
+            verify_file_digest(
                 &workspace.owned(&doc.markdown_name())?,
-                doc.markdown.expected.as_deref(),
-                doc.markdown.pending.as_deref(),
+                doc.markdown.expected.as_ref(),
+                doc.markdown.pending.as_ref(),
             )?;
-            verify_file(
+            verify_file_digest(
                 &workspace.owned(&doc.smart_png_name())?,
-                doc.smart_png.expected.as_deref(),
-                doc.smart_png.pending.as_deref(),
+                doc.smart_png.expected.as_ref(),
+                doc.smart_png.pending.as_ref(),
             )?;
             cleanup = Some((doc.markdown_name(), doc.smart_png_name()));
             workspace.documents[index].tombstone = true;
@@ -1278,21 +1371,44 @@ pub fn persist_edits(
     canvas: &mut CanvasState,
     config: &SoulSnipConfig,
 ) -> Result<(), SmartPngError> {
-    let Some(mut workspace) = canvas.review_workspace.clone() else {
+    if canvas.review_workspace.is_none() {
         return Ok(());
-    };
+    }
     if canvas.drag_mode.is_some() {
         return Err(error("Finish the current interaction before leaving this image."));
     }
-    let live = aligned(canvas);
-    if workspace.selected.is_some() && !workspace.source_matches(&live, config)? {
-        return Err(error(
-            "Update image for this document before leaving this image; source or output geometry changed.",
-        ));
-    }
+    let next_meta = {
+        let workspace = canvas.review_workspace.as_ref().unwrap();
+        if workspace.selected.is_some() && !workspace.source_matches(canvas, config)? {
+            return Err(error(
+                "Update image for this document before leaving this image; source or output geometry changed.",
+            ));
+        }
+        if let Some(active_doc) = workspace.active() {
+            let next = metadata(canvas, &active_doc.smart_png_name())?;
+            if workspace.disk_catalog.is_some() && active_doc.metadata == next {
+                return Ok(());
+            }
+            Some(next)
+        } else {
+            if workspace.disk_catalog.is_some() {
+                return Ok(());
+            }
+            None
+        }
+    };
+    let mut workspace = canvas.review_workspace.clone().unwrap();
     let _lock = WorkspaceLock::acquire(&workspace)?;
-    workspace.assert_current()?;
-    workspace.capture_active(&live)?;
+    if let Some(next) = next_meta {
+        let index = workspace.active_index()?;
+        if workspace.documents[index].metadata != next {
+            workspace.documents[index].metadata = next;
+            workspace.documents[index].revision = workspace.documents[index]
+                .revision
+                .checked_add(1)
+                .ok_or_else(|| error("Review revision overflow"))?;
+        }
+    }
     commit_for_canvas(&mut workspace, canvas)?;
     canvas.review_workspace = Some(workspace);
     Ok(())
@@ -1308,10 +1424,10 @@ pub(crate) fn persist_prompt_notes(
     if canvas.drag_mode.is_some() {
         return Err(error("Finish the current interaction before saving prompt notes."));
     }
-    let live = aligned(canvas);
-    if smart_png::encode_color_image_to_png(&live.bake_redacted_image())? != reference.source_png {
+    if source_pixel_digest(canvas) != reference.source_pixels {
         return Err(error("Image changed; export the current image before copying prompt notes."));
     }
+    let live = aligned(canvas);
     let mut workspace =
         canvas.review_workspace.clone().map(Ok).unwrap_or_else(|| ReviewWorkspace::draft(&live))?;
     workspace.reserve(config, base)?;
@@ -1326,7 +1442,9 @@ pub(crate) fn persist_prompt_notes(
         workspace.documents[index].image_revision = image;
         canvas.review_workspace = Some(workspace.clone());
     }
-    if workspace.image(workspace.documents[index].image_revision)?.source != reference.source_png {
+    if workspace.image(workspace.documents[index].image_revision)?.source_pixels
+        != reference.source_pixels
+    {
         return Err(error("Image reference belongs to a different review source"));
     }
     workspace.capture_active(&live)?;
@@ -1341,10 +1459,11 @@ pub(crate) fn persist_prompt_notes(
     let doc = workspace.documents[index].clone();
     let path = workspace.owned(&doc.markdown_name())?;
     let previous =
-        verify_file(&path, doc.markdown.expected.as_deref(), doc.markdown.pending.as_deref())?;
+        verify_file_digest(&path, doc.markdown.expected.as_ref(), doc.markdown.pending.as_ref())?;
     let desired = text.as_bytes().to_vec();
+    let desired_digest = FileDigest::from_bytes(&desired);
     workspace.documents[index].markdown =
-        Artifact { expected: previous, pending: Some(desired.clone()) };
+        Artifact { expected: previous, pending: Some(desired_digest.clone()) };
     workspace.documents[index].reference_name = Some(name.to_owned());
     workspace.documents[index].reference_dimensions = reference.dimensions;
     workspace.documents[index].reference_scale = reference.coordinate_scale;
@@ -1352,13 +1471,14 @@ pub(crate) fn persist_prompt_notes(
     commit_for_canvas(&mut workspace, canvas)?;
     canvas.review_workspace = Some(workspace.clone());
     let result = (|| {
-        verify_file(
+        verify_file_digest(
             &path,
-            workspace.documents[index].markdown.expected.as_deref(),
-            Some(&desired),
+            workspace.documents[index].markdown.expected.as_ref(),
+            Some(&desired_digest),
         )?;
         atomic_replace(&path, &desired)?;
-        workspace.documents[index].markdown = Artifact { expected: Some(desired), pending: None };
+        workspace.documents[index].markdown =
+            Artifact { expected: Some(desired_digest), pending: None };
         workspace.commit()
     })();
     if let Err(error) = result {
@@ -1425,17 +1545,17 @@ fn write_document(
     workspace.capture_active(&live)?;
     let doc = workspace.documents[index].clone();
     let image = workspace.image(doc.image_revision)?.clone();
-    verify_file(&workspace.owned(&image.source_name())?, Some(&image.source), None)?;
-    verify_file(&workspace.owned(&image.output_name())?, Some(&image.output), None)?;
+    verify_file_digest(&workspace.owned(&image.source_name())?, Some(&image.source), None)?;
+    verify_file_digest(&workspace.owned(&image.output_name())?, Some(&image.output), None)?;
     let md_path = workspace.owned(&doc.markdown_name())?;
     let smart_path = workspace.owned(&doc.smart_png_name())?;
     let image_path = workspace.owned(&image.output_name())?;
     let md_previous =
-        verify_file(&md_path, doc.markdown.expected.as_deref(), doc.markdown.pending.as_deref())?;
-    let smart_previous = verify_file(
+        verify_file_digest(&md_path, doc.markdown.expected.as_ref(), doc.markdown.pending.as_ref())?;
+    let smart_previous = verify_file_digest(
         &smart_path,
-        doc.smart_png.expected.as_deref(),
-        doc.smart_png.pending.as_deref(),
+        doc.smart_png.expected.as_ref(),
+        doc.smart_png.pending.as_ref(),
     )?;
     let mut view = smart_png::manifest_canvas_for_image(&live, image.dimensions, image.scale);
     view.document_name = workspace.image_name().unwrap_or_else(|| image.output_name());
@@ -1448,28 +1568,32 @@ fn write_document(
         &doc.smart_png_name(),
         false,
     )?;
+    let markdown_digest = FileDigest::from_bytes(&markdown);
+    let smart_digest = FileDigest::from_bytes(&smart);
     workspace.documents[index].markdown =
-        Artifact { expected: md_previous, pending: Some(markdown.clone()) };
+        Artifact { expected: md_previous, pending: Some(markdown_digest.clone()) };
     workspace.documents[index].smart_png =
-        Artifact { expected: smart_previous, pending: Some(smart.clone()) };
+        Artifact { expected: smart_previous, pending: Some(smart_digest.clone()) };
     // Structured edits become durable before either derived document is changed.
     commit_for_canvas(&mut workspace, canvas)?;
     canvas.review_workspace = Some(workspace.clone());
     let export_result = (|| {
-        verify_file(
+        verify_file_digest(
             &md_path,
-            workspace.documents[index].markdown.expected.as_deref(),
-            Some(&markdown),
+            workspace.documents[index].markdown.expected.as_ref(),
+            Some(&markdown_digest),
         )?;
         atomic_replace(&md_path, &markdown)?;
-        verify_file(
+        verify_file_digest(
             &smart_path,
-            workspace.documents[index].smart_png.expected.as_deref(),
-            Some(&smart),
+            workspace.documents[index].smart_png.expected.as_ref(),
+            Some(&smart_digest),
         )?;
         atomic_replace(&smart_path, &smart)?;
-        workspace.documents[index].markdown = Artifact { expected: Some(markdown), pending: None };
-        workspace.documents[index].smart_png = Artifact { expected: Some(smart), pending: None };
+        workspace.documents[index].markdown =
+            Artifact { expected: Some(markdown_digest), pending: None };
+        workspace.documents[index].smart_png =
+            Artifact { expected: Some(smart_digest), pending: None };
         workspace.documents[index].exported_revision = Some(workspace.documents[index].revision);
         workspace.documents[index].last_smart = config.quick_clip_mode() == QuickClipMode::SmartPng;
         if !publish

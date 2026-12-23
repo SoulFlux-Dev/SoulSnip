@@ -312,8 +312,6 @@ impl SoulSnipApp {
         &mut self,
         ctx: &egui::Context,
     ) -> Vec<crate::capture::DaemonCaptureEvent> {
-        self.hotkey_daemon.attach_repaint_wakeup(ctx.clone());
-        self.tray_daemon.attach_repaint_wakeup(ctx.clone());
         if self.settings.is_some() {
             let _ = self.hotkey_daemon.poll_pending_events();
             let _ = self.tray_daemon.drain_os_tray_events();
@@ -351,11 +349,16 @@ impl SoulSnipApp {
                 || session.review_margin.name_editor_active
                 || session.canvas.active_callout_editor_id.is_some());
 
-        if focused_in_app_editor && !self.hotkey_daemon.is_suspended() {
-            self.hotkey_daemon.set_modal_suspension(true);
+        if focused_in_app_editor {
+            if !self.editor_suspended_hotkeys && !self.hotkey_daemon.is_suspended() {
+                self.editor_suspended_hotkeys = true;
+                self.hotkey_daemon.set_modal_suspension(true);
+            }
             let _ = self.hotkey_daemon.poll_pending_events();
-            self.hotkey_daemon.set_modal_suspension(false);
             return Vec::new();
+        } else if self.editor_suspended_hotkeys {
+            self.editor_suspended_hotkeys = false;
+            self.hotkey_daemon.set_modal_suspension(false);
         }
 
         let events = self.hotkey_daemon.poll_pending_events();

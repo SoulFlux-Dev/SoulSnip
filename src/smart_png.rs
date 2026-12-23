@@ -286,44 +286,24 @@ pub fn serialize_smart_png(
             "Workspace metadata exceeds import limit".to_owned(),
         ));
     }
-    let state_z_compressed = compress_zlib(state_json_bytes)?;
-    let state_z_b64 = encode_base64(&state_z_compressed);
     let manifest_bytes = manifest_md.as_bytes();
-    let manifest_z_b64 = if !manifest_md.is_empty() {
-        let manifest_z_compressed = compress_zlib(manifest_bytes)?;
-        encode_base64(&manifest_z_compressed)
+    let audio_json = if !metadata.voice_memos.is_empty() {
+        serialize_voice_memos_json(&metadata.voice_memos)
     } else {
         String::new()
     };
 
-    let (audio_json, audio_z_b64) = if !metadata.voice_memos.is_empty() {
-        let json = serialize_voice_memos_json(&metadata.voice_memos);
-        let compressed = compress_zlib(json.as_bytes())?;
-        let b64 = encode_base64(&compressed);
-        (json, b64)
-    } else {
-        (String::new(), String::new())
-    };
-
     if state_json_bytes.len() > MAX_STATE_DECOMPRESSED_BYTES
-        || state_z_b64.len() > MAX_STATE_DECOMPRESSED_BYTES
         || manifest_bytes.len() > MAX_STATE_DECOMPRESSED_BYTES
-        || manifest_z_b64.len() > MAX_STATE_DECOMPRESSED_BYTES
         || audio_json.len() > MAX_STATE_DECOMPRESSED_BYTES
-        || audio_z_b64.len() > MAX_STATE_DECOMPRESSED_BYTES
     {
         return Err(SmartPngError::DecompressedLimitExceeded {
             max_bytes: MAX_STATE_DECOMPRESSED_BYTES,
         });
     }
 
-    let total_text_bytes = SMART_PNG_VERSION.len()
-        + manifest_bytes.len()
-        + manifest_z_b64.len()
-        + state_json_bytes.len()
-        + state_z_b64.len()
-        + audio_json.len()
-        + audio_z_b64.len();
+    let total_text_bytes =
+        SMART_PNG_VERSION.len() + manifest_bytes.len() + state_json_bytes.len() + audio_json.len();
     if total_text_bytes > MAX_TOTAL_TEXT_MEMORY {
         return Err(SmartPngError::TotalTextMemoryExceeded { max_bytes: MAX_TOTAL_TEXT_MEMORY });
     }
@@ -332,17 +312,14 @@ pub fn serialize_smart_png(
     let iend_pos =
         chunks.iter().position(|c| &c.chunk_type == b"IEND").ok_or(SmartPngError::MissingIend)?;
 
-    let mut ancillary = Vec::with_capacity(7);
+    let mut ancillary = Vec::with_capacity(4);
     ancillary.push(build_text_chunk(CHUNK_VERSION, SMART_PNG_VERSION));
     if !manifest_md.is_empty() {
         ancillary.push(build_itxt_chunk(CHUNK_MANIFEST, manifest_md, true)?);
-        ancillary.push(build_ztxt_chunk(CHUNK_MANIFEST_ZTXT, &manifest_z_b64)?);
     }
     ancillary.push(build_itxt_chunk(CHUNK_STATE_ITXT, &state_json, true)?);
-    ancillary.push(build_ztxt_chunk(CHUNK_STATE_ZTXT, &state_z_b64)?);
     if !metadata.voice_memos.is_empty() {
         ancillary.push(build_itxt_chunk(CHUNK_AUDIO_ITXT, &audio_json, true)?);
-        ancillary.push(build_ztxt_chunk(CHUNK_AUDIO_ZTXT, &audio_z_b64)?);
     }
 
     chunks.splice(iend_pos..iend_pos, ancillary);

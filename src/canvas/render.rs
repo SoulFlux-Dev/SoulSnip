@@ -44,6 +44,7 @@ pub fn paint_annotation_item(
         painter,
         item,
         image_data,
+        None,
         viewport,
         viewport_rect,
         AnnotationPaintState { is_selected, is_hovered, ..Default::default() },
@@ -79,6 +80,7 @@ fn paint_annotation_item_with_inline_state(
     painter: &egui::Painter,
     item: &AnnotationItem,
     image_data: &ColorImage,
+    raster: Option<&CanvasRasterSurface>,
     viewport: &CanvasViewport,
     viewport_rect: Rect,
     state: AnnotationPaintState,
@@ -406,27 +408,39 @@ fn paint_annotation_item_with_inline_state(
                     painter.rect_filled(screen_rect, CornerRadius::same(2), Color32::BLACK);
                 }
                 RedactionMode::Pixelate => {
-                    let cells = CanvasRasterSurface::compute_pixelated_mosaic_cells(
-                        image_data,
-                        *rect,
-                        *block_size,
-                    );
-                    if cells.is_empty() {
-                        painter.rect_filled(
-                            screen_rect,
-                            CornerRadius::same(2),
-                            Color32::from_rgb(20, 22, 28),
+                    let paint_cells = |cells: &[super::RedactionMosaicCell]| {
+                        if cells.is_empty() {
+                            painter.rect_filled(
+                                screen_rect,
+                                CornerRadius::same(2),
+                                Color32::from_rgb(20, 22, 28),
+                            );
+                        } else {
+                            for cell in cells {
+                                let c0 = viewport.doc_to_screen(cell.doc_rect.min, viewport_rect);
+                                let c1 = viewport.doc_to_screen(cell.doc_rect.max, viewport_rect);
+                                painter.rect_filled(
+                                    Rect::from_two_pos(c0, c1),
+                                    CornerRadius::ZERO,
+                                    cell.color,
+                                );
+                            }
+                        }
+                    };
+                    if let Some(raster) = raster {
+                        raster.with_cached_pixelated_mosaic_cells(
+                            item.id,
+                            *rect,
+                            *block_size,
+                            paint_cells,
                         );
                     } else {
-                        for cell in cells {
-                            let c0 = viewport.doc_to_screen(cell.doc_rect.min, viewport_rect);
-                            let c1 = viewport.doc_to_screen(cell.doc_rect.max, viewport_rect);
-                            painter.rect_filled(
-                                Rect::from_two_pos(c0, c1),
-                                CornerRadius::ZERO,
-                                cell.color,
-                            );
-                        }
+                        let cells = CanvasRasterSurface::compute_pixelated_mosaic_cells(
+                            image_data,
+                            *rect,
+                            *block_size,
+                        );
+                        paint_cells(&cells);
                     }
                 }
             }
@@ -740,7 +754,8 @@ pub fn render_canvas_workspace(
 
     topbar.is_dirty = canvas.is_dirty;
     topbar.is_blank_sketchpad = canvas.is_blank_sketchpad;
-    topbar.has_saved_path = canvas.last_saved_smart_png.is_some();
+    topbar.has_saved_path =
+        canvas.last_saved_path.is_some() || canvas.last_saved_smart_png.is_some();
     topbar.can_undo = canvas.can_undo();
     topbar.can_redo = canvas.can_redo();
 
@@ -830,6 +845,7 @@ pub fn render_canvas_workspace(
             &painter,
             item,
             &canvas.raster.image_data,
+            Some(&canvas.raster),
             &canvas.viewport,
             viewport_rect,
             AnnotationPaintState { is_selected, is_hovered, suppress_callout_text },
